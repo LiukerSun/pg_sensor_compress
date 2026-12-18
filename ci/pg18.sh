@@ -38,22 +38,16 @@ runuser -u postgres -- initdb -D /tmp/ci-data --locale=C -E UTF8 \
     --auth-local=peer --auth-host=reject > /dev/null
 runuser -u postgres -- pg_ctl -w -t 45 -D /tmp/ci-data -l /tmp/pg.log \
     -o "-c listen_addresses='' -k /var/run/postgresql" start
+# Manual ClickBench needs the same installed package and isolated cluster.
+if [[ ${1:-} == --build-only ]]; then
+    exit 0
+fi
 runuser -u postgres -- make PG_CONFIG="$PG_CONFIG" with_llvm=no \
     CONTRIB_TESTDB=sc_regression installcheck || {
     cat regression.diffs /tmp/pg.log
     exit 1
 }
 runuser -u postgres -- python3 -B ci/archive_roundtrip.py
-# Exercise the installed package on small disposable fixtures. Timing
-# thresholds belong to isolated candidate measurements, never shared CI.
-runuser -u postgres -- python3 -B benchmarks/candidate_scale.py \
-    --candidate-version "$EXT_VERSION" --rows 100000 200000 --output /tmp/scale.json
-runuser -u postgres -- python3 -B benchmarks/candidate_memory.py \
-    --candidate-version "$EXT_VERSION" --clients 1 2 --budgets 0 1 16 --output /tmp/memory.json
-runuser -u postgres -- python3 -B benchmarks/candidate_mixed.py \
-    --candidate-version "$EXT_VERSION" --seconds 2 --writers 2 --archivers 2 \
-    --move-batch 1000 --output /tmp/mixed.json
-python3 -B benchmarks/check_candidate.py /tmp/scale.json /tmp/mixed.json /tmp/memory.json
 runuser -u postgres -- createdb baseline
 runuser -u postgres -- createdb realtime
 runuser -u postgres -- psql -Xw -v ON_ERROR_STOP=1 -d realtime \

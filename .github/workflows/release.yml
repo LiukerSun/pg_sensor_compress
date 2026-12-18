@@ -21,16 +21,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build PGXS package, run regression, compare three databases and measure performance
+      - name: Build package, run regression and check data integrity
         id: package
         run: bash ci/check.sh "$GITHUB_RUN_NUMBER" "$RUNNER_TEMP/dist"
-      - name: Verify raw performance samples and show the report
-        shell: bash
+      - name: Verify the tested build's revision and version
+        env:
+          TAG: ${{ steps.package.outputs.tag }}
         run: |
-          python3 -B ci/performance.py "$RUNNER_TEMP/dist/performance.json" > "$RUNNER_TEMP/replayed.md"
-          cmp "$RUNNER_TEMP/replayed.md" "$RUNNER_TEMP/dist/performance.md"
-          cat "$RUNNER_TEMP/replayed.md" >> "$GITHUB_STEP_SUMMARY"
-      - name: Preserve tested binaries, source and performance report
+          cd "$RUNNER_TEMP/dist"
+          jq -e --arg sha "$GITHUB_SHA" --arg ver "${TAG#v}" \
+            '.commit == $sha and .version == $ver' build.json > /dev/null
+      - name: Preserve tested binaries, source and build metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sensor-compress-${{ steps.package.outputs.tag }}-${{ github.run_id }}
@@ -78,8 +79,8 @@ jobs:
               --notes "PostgreSQL 18 · Debian 13 amd64 · PGXS source · SHA-256
 
           Extension version ${TAG%.*}. Build $GITHUB_RUN_NUMBER from $GITHUB_SHA.
-          [Test run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · [Installation]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/1.7/README.md) · [Performance]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$TAG/performance.md)" \
-              *.deb *.tar.gz performance.md performance.json SHA256SUMS
+          [Test run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · [Installation]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/1.7/README.md) · [Manual ClickBench]($GITHUB_SERVER_URL/$GH_REPO/actions/workflows/clickbench.yml)" \
+              *.deb *.tar.gz build.json SHA256SUMS
             created=true
           fi
           [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$GITHUB_SHA" ]]
@@ -91,12 +92,12 @@ jobs:
           sha256sum --strict -c SHA256SUMS
           # A retry must also validate a complete release of this commit.
           for file in "sensor_compress-${TAG#v}.tar.gz" \
-              "postgresql-18-sensor-compress_${TAG#v}_debian13-amd64.deb" performance.md performance.json; do
+              "postgresql-18-sensor-compress_${TAG#v}_debian13-amd64.deb" build.json; do
             test -s "$file"
             grep -Fxq "$(sha256sum "$file")" SHA256SUMS
           done
           jq -e --arg sha "$GITHUB_SHA" --arg ver "${TAG#v}" \
-            '.commit == $sha and .version == $ver' performance.json > /dev/null
+            '.commit == $sha and .version == $ver' build.json > /dev/null
           echo "Verified [$TAG]($GITHUB_SERVER_URL/$GH_REPO/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
 
   cleanup:

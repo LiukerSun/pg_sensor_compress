@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 version=$(git show HEAD:sensor_compress.control | awk -F"'" '/^default_version *=/ {print $2}')
 build=$1
+commit=$(git rev-parse HEAD)
 [[ "$version" =~ ^[0-9]+\.[0-9]+$ && "$build" =~ ^[0-9]+$ ]]
 package="$version.$build"
 out=$(realpath "$2")
@@ -27,11 +28,11 @@ docker run -d --name "$mysql" --network none \
     -e MYSQL_ROOT_PASSWORD="$(openssl rand -hex 30)" -e MYSQL_DATABASE=checks mysql:8.0
 docker exec "$pg" bash /src/ci/pg18.sh
 python3 "$tmp/ci/parity.py" "$pg" "$mysql"
-python3 -B "$tmp/ci/performance.py" "$pg" "$mysql" "$out" "$package" "$(git rev-parse HEAD)"
 docker cp "$pg:/tmp/extension.deb" "$out/$deb"
 (
     cd "$out"
-    sha256sum "$src" "$deb" performance.md performance.json > SHA256SUMS
+    printf '{"commit":"%s","version":"%s"}\n' "$commit" "$package" > build.json
+    sha256sum "$src" "$deb" build.json > SHA256SUMS
     sha256sum -c SHA256SUMS
 )
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then

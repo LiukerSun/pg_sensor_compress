@@ -2,11 +2,12 @@
 
 [返回首页](../../README.md) · [工作流](../../.github/workflows/release.yml) · [运行记录](https://github.com/LiukerSun/pg_sensor_compress/actions/workflows/release.yml) · [正式版下载](https://github.com/LiukerSun/pg_sensor_compress/releases/latest)
 
-| 触发条件 | 构建、测试和性能分析 | 发布与清理 |
+| 触发条件 | 构建与正确性检查 | 发布与清理 |
 | --- | --- | --- |
 | 指向 `main` 的 PR 新建、更新或重开 | 执行 | 跳过 |
 | 向 `main` 推送，包括合并 PR | 执行 | 成功后发正式版，重新下载并校验通过后清理对应 PR 分支 |
-| 在 Actions 页面手动运行 | 执行 | 跳过 |
+| 手动运行 PostgreSQL 18 CI and release | 执行 | 跳过 |
+| 手动运行 [ClickBench](../../benchmarks/clickbench/README.md#github-actions-手动运行) | 构建安装包并单独执行基准 | 跳过 |
 
 每次 push 构建该次推送的最终提交。一次推送包含多个提交时只产生一个构建。发布目标为触发时记录的提交 SHA。校验任务只读仓库，发布和清理分为两个独立任务，只有它们有写权限。使用 GitHub 自动提供的令牌，无需生产数据库、服务器地址或 SSH 密钥。
 
@@ -34,16 +35,14 @@ git commit -m "perf: reduce archive reads"
 out=$(mktemp -d)
 bash ci/check.sh 0 "$out"
 (cd "$out" && sha256sum -c SHA256SUMS)
-python3 -B ci/performance.py "$out/performance.json" > "$out/replayed.md"
-cmp "$out/replayed.md" "$out/performance.md"
 git push -u origin HEAD
 gh pr create --base main --web
 gh pr checks --watch
 ```
 
-PR 中说明变更、预期收益和风险。查看 Actions 摘要中的吞吐量、P95、归档耗时、聚合与明细查询耗时、实际解码块数。下载产物可检查原始样本。重点检查回退路径和变慢的场景，记录结论后再合并。
+PR 中说明变更、预期收益和风险。自动检查包括编译、安装、流程单测、九组 SQL 回归、归档读回及三库小样本字段一致性。发布使用通过检查的同一份安装包。
 
-编译、安装、流程单测、六组 SQL 回归、三库数据一致性、归档块与执行计划检查、报告复算都要通过。共享运行器的计时仅作诊断。涉及查询、写入或压缩性能的决策，按[固定硬件试验](testing.md#3-性能试验准备)对照上一正式包和候选包，记录提交、参数、结果和已知退化。宽表再参考 [ClickBench 复现说明](../../benchmarks/clickbench/README.md)。
+性能测量独立于发布。需要数据时，手动运行 [ClickBench](../../benchmarks/clickbench/README.md#github-actions-手动运行)，核对原生与压缩查询的结果、耗时和空间。报告随该次基准运行单独保存。
 
 ## 3. 合并和发布
 
@@ -63,7 +62,7 @@ gh run watch "$run_id" --exit-status
 
 - 安装版本来自 `sensor_compress.control`。发布标签为 `v<扩展版本>.<工作流运行序号>`，例如 `v1.4.42`。PR 和手动检查也会消耗序号，失败会留空号。重新执行同一次运行沿用原序号。
 - 包版本示例为 `1.4.42`。SQL 扩展版本仍是 `1.4`，不需要每次构建都执行 SQL 升级。
-- 每次发布都提供 Debian 13 amd64 的 PostgreSQL 18 安装包、对应提交的 PGXS 源码压缩包和 `SHA256SUMS`。从本流程启用起，还附带 `performance.md` 和 `performance.json`，两者均计入校验清单。校验任务使用实际生成的安装包跑测试。发布任务下载同一份产物，校验通过后上传，再从 GitHub 下载核对。
+- 每次发布都提供 Debian 13 amd64 的 PostgreSQL 18 安装包、对应提交的 PGXS 源码压缩包和 `SHA256SUMS`。`build.json` 记录完整提交号和包版本，与安装包及源码一起计入校验清单。校验任务使用实际生成的安装包跑测试。发布任务下载同一份产物，校验通过后上传，再从 GitHub 下载核对。
 - 单次构建的 Actions 产物保留 14 天。正式版通过 [GitHub Releases](https://github.com/LiukerSun/pg_sensor_compress/releases) 保存。
 
 ### 下载和安装
@@ -90,7 +89,7 @@ sudo apt-get install ./postgresql-18-sensor-compress_*.deb
 
 ## 4. 发版后清理
 
-[清理脚本](../../ci/cleanup.py)仅在 `main` 的发布任务成功后自动执行。先核对正式标签、发布提交、安装包和报告，再查这个提交唯一对应的已合并 PR。
+[清理脚本](../../ci/cleanup.py)仅在 `main` 的发布任务成功后自动执行。先核对正式标签、发布提交、安装包和构建记录，再查这个提交唯一对应的已合并 PR。
 
 - 只清理同仓库、目标为 `main` 的分支。建议使用 `feat/`、`fix/`、`perf/`、`ci/`、`test/` 或 `docs/` 前缀。另支持 `feature/`、`hotfix/`、`refactor/`、`build/`、`chore/`、`dev/`。后缀使用英文字母、数字、点、下划线、连字符和斜杠。
 - 默认分支、受保护分支、外部仓库和仍被其他开放 PR 使用的分支保留。直接提交、PR 归属不唯一、已删除或合并后新增提交时跳过。执行删除时 Git 再比对远端提交，遇到并发推送则拒绝删除。

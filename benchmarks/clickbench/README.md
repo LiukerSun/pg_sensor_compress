@@ -2,6 +2,20 @@
 
 [实测报告](../../docs/1.4/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
+## GitHub Actions 手动运行
+
+[ClickBench 工作流](../../.github/workflows/clickbench.yml)进入默认分支后，打开 **Actions → ClickBench → Run workflow**，选择待测分支。普通 PR、推送和发版不会启动基准。工作流只需要仓库读取权限，在 GitHub 托管的 Linux 运行器上创建临时 PostgreSQL 18 容器。无需云服务器、数据库密码或业务快照。
+
+每次用待测提交生成并安装 Debian 包，核对固定输入的 SHA-256。取 10 万行、105 列样本，执行全部 43 条查询。每组保持独立会话，关闭并行，先预热一次，再交错计时九轮。三组分别是原生 PG、插件关闭块统计、插件开启块统计。统计开关的两组使用相同归档。Q31 的 LIMIT 边界存在并列，额外核对全部有序分组。
+
+运行摘要列出各查询耗时中位数、各组中位数之和及存储节省比例。下载 `clickbench-*` 产物获取 `sample.json`、`report.md` 和 `SHA256SUMS`，保留 14 天。样本用于开发对比，不提交官方排行榜。共享运行器速度有波动，结果不作为发版门槛。
+
+下载并解压后，可在同一提交的仓库根目录只复算报告。将 `sample.json` 路径替换为下载位置。
+
+```bash
+python3 -B ci/clickbench_report.py sample.json "$(git rev-parse HEAD)"
+```
+
 ## 本地样本
 
 需要 Python 3.9+、curl、PostgreSQL 18 客户端及独立测试实例。用 `PGHOST`、`PGPORT`、`PGUSER` 和受保护的 `PGPASSFILE` 连接。角色需能创建数据库、安装扩展并 LOAD 模块。使用直连或会话级连接池。脚本会新建随机命名的临时库，退出时只删除本次成功创建的库。强制杀进程后要检查残留库。

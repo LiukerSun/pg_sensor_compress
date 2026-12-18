@@ -1,6 +1,6 @@
 # 1.7 · 文本设备索引与会话缓存
 
-[服务器报告](benchmarks/README.md) · [阿里云快照复测](aliyun-benchmark.md) · [分轮测量](benchmarks/) · [1.6 延迟物化](../1.6/README.md) · [1.5 块格式和类型](../1.5/README.md) · [普通表归档限制](../../README.md#使用限制)
+[服务器报告](benchmarks/README.md) · [手动 ClickBench](../../benchmarks/clickbench/README.md#github-actions-手动运行) · [分轮测量](benchmarks/) · [1.6 延迟物化](../1.6/README.md) · [1.5 块格式和类型](../1.5/README.md) · [普通表归档限制](../../README.md#使用限制)
 
 已有应用继续向原表写入，用 `events_all` 查询冷热数据。1.7 沿用 SCC1 和 SCB1 格式。新功能按需开启，升级不会自动回填索引、重写历史块或在 `INSERT` 时执行压缩。
 
