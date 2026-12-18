@@ -177,6 +177,53 @@ class Archive17Evidence(unittest.TestCase):
             self.assertEqual(moved + r[6], i * 20)
         self.assertEqual((moved, d["samples"][-1][6]), (11400, 20))
 
+    def test_500m_sensor_snapshot(self):
+        run, native, mysql, paired = map(
+            sample, ("full500", "verified500", "mycount500", "mysql500")
+        )
+        for result in (native, mysql, run):
+            self.assertEqual(result["rows"], 500_000_000)
+        self.assertEqual(run["columns"], 5)
+        self.assertEqual(run["input_rows"] - run["removed_rows"], run["rows"])
+        self.assertEqual(run["input_native_rows"] + run["input_legacy_rows"], run["input_rows"])
+        self.assertEqual(run["invalid_metadata"], 0)
+        self.assertTrue(run["complete"] and run["persistent_sessions"])
+        self.assertEqual((native["parts"], native["nonempty"]), (183, 59))
+        self.assertTrue(native["expected_match"] and native["selected_id_match"])
+        self.assertTrue(native["restored_sha256_match"])
+        self.assertFalse(native["extension_installed"] or native["invalid_indexes"])
+        self.assertTrue(mysql["matched"])
+        self.assertEqual(len(mysql["batches"]), native["nonempty"])
+        self.assertEqual(sum(n for n, _ in mysql["batches"]), run["rows"])
+        self.assertEqual(paired["source_rows"], 14_012_105)
+        self.assertTrue(paired["persistent"])
+        self.assertEqual(set(paired["cases"]), {"device_hour", "device_year"})
+        expected = dict(count=1, stats=1, device_hour=23, device_year=345, window=921, empty=0)
+        self.assertEqual(set(run["cases"]), set(expected))
+        for trial in (run, paired):
+            self.assertEqual(trial["rounds"], 9)
+            for name, case in trial["cases"].items():
+                self.assertTrue(case["stable"])
+                self.assertEqual(case["rows"], expected[name])
+                arms = {"archive"}
+                if name in paired["cases"]:
+                    arms.add("plain")
+                if trial is paired:
+                    arms.add("mysql")
+                    self.assertTrue(case["all_matched"])
+                self.assertEqual(set(case["arms"]), arms)
+                for arm in case["arms"].values():
+                    self.assertEqual(len(arm["ms"]), trial["rounds"])
+                    self.assertEqual(median(arm["ms"]), arm["median_ms"])
+        for name in ("count", "stats", "window", "empty"):
+            metrics = run["cases"][name]["arms"]["archive"]["profile"]
+            if name in ("count", "stats"):
+                self.assertTrue(metrics["stats"])
+                self.assertEqual(metrics["placeholders"], run["blocks"])
+                self.assertEqual(metrics["restored"], 0)
+            else:
+                self.assertEqual(metrics["blocks"], 10 if name == "window" else 0)
+
     def test_scale(self):
         for width in (16, 105):
             self.assertEqual(len(columns(width).split(",")), width)
