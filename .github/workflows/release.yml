@@ -59,9 +59,11 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           cd dist
           sha256sum -c SHA256SUMS
+          # Never move a tag or overwrite an existing release.
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" |
+            jq -r --arg ref "refs/tags/$TAG" '.[] | select(.ref == $ref) | .object.sha')
+          [[ -z "$existing" || "$existing" == "$GITHUB_SHA" ]]
           if gh release view "$TAG" --json isDraft >/dev/null 2>&1; then
-            # A rerun must never replace a previously published build.
-            [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$GITHUB_SHA" ]]
             [[ "$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" == false ]]
           else
             gh release create "$TAG" --target "$GITHUB_SHA" \
@@ -72,5 +74,6 @@ jobs:
           [Test run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · [Installation]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/AI_GUIDE.md)" \
               *.deb *.tar.gz SHA256SUMS
           fi
+          [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$GITHUB_SHA" ]]
           gh release download "$TAG" --dir ../published
           (cd ../published && sha256sum -c SHA256SUMS)

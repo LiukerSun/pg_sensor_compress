@@ -2,7 +2,7 @@
 # Build a committed revision. Only the new containers and temporary files are used.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-version=$(awk -F"'" '/^default_version *=/ {print $2}' sensor_compress.control)
+version=$(git show HEAD:sensor_compress.control | awk -F"'" '/^default_version *=/ {print $2}')
 build=$1
 [[ "$version" =~ ^[0-9]+\.[0-9]+$ && "$build" =~ ^[0-9]+$ ]]
 package="$version.$build"

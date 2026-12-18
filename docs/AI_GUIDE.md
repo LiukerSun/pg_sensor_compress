@@ -83,7 +83,7 @@ PGSERVICE=app_admin pg_dump -w -Fc -f "$backup" && pg_restore --list "$backup"
 准备好 Git 后，用下列命令在新目录中检出含有 1.3 的分支。已有仓库可直接核对版本和提交，保留未提交的工作。用于正式部署时，记录经过审核的提交号。
 
 ```sh
-git clone --branch feat/relational-archive-1.3 --single-branch \
+git clone --branch main --single-branch \
   https://github.com/LiukerSun/pg_sensor_compress.git
 cd pg_sensor_compress
 git rev-parse HEAD
