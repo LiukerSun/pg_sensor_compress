@@ -1,4 +1,4 @@
-/* Block pruning and transparent scalar aggregates on 1.4 archive views.
+/* Block pruning, late materialization and aggregates on archive views.
  *
  * Keep the rewritten view, its relation locks, permissions and snapshot.
  * Full blocks emit a single placeholder row plus partial aggregates. Other
@@ -6,6 +6,7 @@
  */
 #include "postgres.h"
 #include "fmgr.h"
+#include "codec.h"
 
 #include "access/stratnum.h"
 #include "catalog/dependency.h"
@@ -14,10 +15,16 @@
 #include "catalog/pg_collation_d.h"
 #include "access/htup_details.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_operator_d.h"
+#include "optimizer/optimizer.h"
+#include "parser/parse_func.h"
 #include "commands/extension.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/planner.h"
+#include "optimizer/cost.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/paths.h"
 #include "parser/parse_coerce.h"
 #include "parser/parsetree.h"
 #include "utils/builtins.h"
@@ -27,7 +34,12 @@
 #include "utils/typcache.h"
 
 static planner_hook_type previous_planner;
+static set_rel_pathlist_hook_type previous_paths;
+static int parallel_min_blocks;
 static bool enable_archive_stats = true;
+static bool enable_projection = true;
+static bool enable_late = true;
+static bool enable_device_index = true;
 
 typedef struct
 {
@@ -44,6 +56,9 @@ typedef struct
     Var *hi;
     Oid rowrel;
     int time_att;
+    int device_att;
+    Var *device_ids;
+    Oid key_func;
     Node *whole;
     Node *overlap;
     Bitmapset *needed;
@@ -139,17 +154,60 @@ match_archive(Query *q, Archive *a)
     if (!IsA(rtf->funcexpr, FuncExpr))
         return false;
     a->unnest = (FuncExpr *) rtf->funcexpr;
-    if (a->unnest->funcid != F_UNNEST_ANYARRAY ||
-        !IsA(linitial(a->unnest->args), FuncExpr))
-        return false;
-    read = (FuncExpr *) linitial(a->unnest->args);
-    if (list_length(read->args) != 7 ||
-        get_func_namespace(read->funcid) != get_namespace_oid("sensor_compress", true) ||
-        strcmp(get_func_name(read->funcid), "_archive_read") != 0)
+    if (a->unnest->funcid == F_UNNEST_ANYARRAY)
+    {
+        if (!IsA(linitial(a->unnest->args), FuncExpr))
+            return false;
+        read = (FuncExpr *) linitial(a->unnest->args);
+        if (list_length(read->args) != 7 || strcmp(get_func_name(read->funcid), "_archive_read"))
+            return false;
+    }
+    else
+    {
+        Const *mask, *stub;
+
+        read = a->unnest;
+        a->unnest = NULL;
+        if ((list_length(read->args) != 9 && list_length(read->args) != 12) ||
+            strcmp(get_func_name(read->funcid), "_archive_rows") ||
+            !IsA(list_nth(read->args, 7), Const) || !IsA(list_nth(read->args, 8), Const))
+            return false;
+        mask = (Const *) list_nth(read->args, 7);
+        stub = (Const *) list_nth(read->args, 8);
+        if (mask->consttype != BYTEAOID || !mask->constisnull ||
+            stub->consttype != BOOLOID || stub->constisnull || DatumGetBool(stub->constvalue))
+            return false;
+    }
+    if (get_func_namespace(read->funcid) != get_namespace_oid("sensor_compress", true))
         return false;
     ext = get_extension_oid("sensor_compress", true);
     if (!OidIsValid(ext) || getExtensionOfObject(ProcedureRelationId, read->funcid) != ext)
         return false;
+    if (!a->unnest && list_length(read->args) == 12)
+    {
+        Node *filters = list_nth(read->args, 9);
+        Node *att = list_nth(read->args, 10);
+        Node *ids = list_nth(read->args, 11);
+
+        if (!IsA(filters, Const) || !((Const *) filters)->constisnull ||
+            !IsA(att, Const) || ((Const *) att)->constisnull ||
+            ((Const *) att)->consttype != INT4OID)
+            return false;
+        a->device_att = DatumGetInt32(((Const *) att)->constvalue);
+        if (a->device_att != 0)
+        {
+            Var *v = (Var *) ids;
+
+            if (a->device_att < 1 || a->device_att > list_length(a->cold->targetList) ||
+                !IsA(ids, Var) || v->varno != 1 || v->varlevelsup ||
+                v->varattno <= 8 || v->vartype != INT8ARRAYOID ||
+                strcmp(get_attname(blocks->relid, v->varattno, false), "device_ids"))
+                return false;
+            a->device_ids = v;
+        }
+        else if (!IsA(ids, Const) || !((Const *) ids)->constisnull)
+            return false;
+    }
     /* The archive table has the same layout for new and upgraded archives. */
     for (i = 0; i < 6; ++i)
     {
@@ -173,7 +231,8 @@ match_archive(Query *q, Archive *a)
     a->lo = list_nth(read->args, 4);
     a->hi = list_nth(read->args, 5);
     a->time_att = DatumGetInt32(time->constvalue);
-    a->rowrel = get_typ_typrelid(get_element_type(read->funcresulttype));
+    a->rowrel = get_typ_typrelid(a->unnest ? get_element_type(read->funcresulttype) :
+                                    read->funcresulttype);
     if (!OidIsValid(a->rowrel) || a->time_att < 1 ||
         a->time_att > list_length(a->cold->targetList))
         return false;
@@ -185,7 +244,9 @@ match_archive(Query *q, Archive *a)
 
         ++i;
         if (!IsA(v, Var) || v->varno != 2 || v->varattno != i ||
-            v->varlevelsup || te->resjunk ||
+            v->varlevelsup || te->resjunk || i > list_length(a->op->colTypes) ||
+            v->vartype != list_nth_oid(a->op->colTypes, i - 1) ||
+            (i == a->device_att && !sc_integer_type(v->vartype)) ||
             (i == a->time_att && v->vartype != a->lo->vartype))
             return false;
     }
@@ -736,6 +797,11 @@ rewrite_aggregates(Query *q, Archive a)
 
         te->expr = choose(copyObject(a.whole), (Expr *) copyObject(a.lo), te->expr);
     }
+    if (!a.unnest)
+    {
+        lfirst(list_nth_cell(a.read->args, 8)) = a.whole;
+        return true;
+    }
     placeholder = makeNode(ArrayExpr);
     placeholder->array_typeid = a.read->funcresulttype;
     placeholder->element_typeid = get_element_type(placeholder->array_typeid);
@@ -746,11 +812,263 @@ rewrite_aggregates(Query *q, Archive a)
     return true;
 }
 
+/* Walk only the caller, including resjunk sort keys, aggregate filters,
+ * window expressions and PG18 grouping expressions. Whole rows, correlated
+ * queries and unfamiliar sources keep the original full-width function. */
+static bool
+collect_columns(Node *node, bytea *mask)
+{
+    if (!node)
+        return false;
+    if (IsA(node, Var))
+    {
+        Var *v = (Var *) node;
+
+        if (v->varlevelsup || v->varattno <= 0)
+            return true;
+#if PG_VERSION_NUM >= 180000
+        if (v->varno == 2) /* the group RTE itself is visited below */
+            return false;
+#endif
+        if (v->varno != 1 || v->varattno > VARSIZE(mask) - VARHDRSZ)
+            return true;
+        VARDATA(mask)[v->varattno - 1] = 1;
+        return false;
+    }
+    if (IsA(node, Query) || IsA(node, SubLink))
+        return true;
+    return expression_tree_walker(node, collect_columns, mask);
+}
+
+static void
+project_columns(Query *q, Archive *a)
+{
+    int width = list_length(a->cold->targetList);
+    bytea *mask;
+
+    if (!enable_projection || a->unnest || q->hasSubLinks || q->cteList)
+        return;
+    mask = palloc0(VARHDRSZ + width);
+    SET_VARSIZE(mask, VARHDRSZ + width);
+    if (!query_tree_walker(q, collect_columns, mask, QTW_IGNORE_RT_SUBQUERIES))
+        lfirst(list_nth_cell(a->read->args, 7)) =
+            makeConst(BYTEAOID, -1, InvalidOid, -1, PointerGetDatum(mask), false, false);
+}
+
+/* The reader receives a bounded array of (attribute, strategy, value)
+ * triples. PostgreSQL supplies the current bind values on each execution.
+ * All filters remain on the original SELECT for the executor to recheck. */
+static ArrayExpr *
+int8_array(List *elements)
+{
+    ArrayExpr *array = makeNode(ArrayExpr);
+
+    array->array_typeid = INT8ARRAYOID;
+    array->element_typeid = INT8OID;
+    array->elements = elements;
+    array->location = -1;
+    return array;
+}
+
+static Expr *
+int8_const(int64 value)
+{
+    return (Expr *) makeConst(INT8OID, -1, InvalidOid, sizeof(int64),
+                              Int64GetDatum(value), false, FLOAT8PASSBYVAL);
+}
+
+static Expr *
+filter_key(Archive *a, Node *value)
+{
+    if (!IsA(value, Const) &&
+        !(IsA(value, Param) && ((Param *) value)->paramkind == PARAM_EXTERN))
+        return NULL;
+    if (!sc_ordered_type(exprType(value)))
+        return NULL;
+    return (Expr *) makeFuncExpr(a->key_func, INT8OID, list_make1(copyObject(value)),
+                                  InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+}
+
+static Node *
+device_test(Archive *a, List *values)
+{
+    NullTest *missing = makeNode(NullTest);
+    Expr *overlap;
+
+    missing->arg = (Expr *) copyObject(a->device_ids);
+    missing->nulltesttype = IS_NULL;
+    missing->location = -1;
+    overlap = make_opclause(OID_ARRAY_OVERLAP_OP, BOOLOID, false,
+                            (Expr *) copyObject(a->device_ids), (Expr *) int8_array(values),
+                            InvalidOid, InvalidOid);
+    return (Node *) make_orclause(list_make2(overlap, missing));
+}
+
+/* IN on a device column can prune blocks, but is still evaluated row by
+ * row by PostgreSQL. Only accept the built-in integer equality family. */
+static Node *
+device_list(Archive *a, ScalarArrayOpExpr *op)
+{
+    Var *v;
+    ArrayExpr *arr;
+    List *keys = NIL;
+    ListCell *cell;
+    Oid family;
+
+    if (!enable_device_index || !a->device_ids || !op->useOr ||
+        op->opno >= FirstNormalObjectId || list_length(op->args) != 2 ||
+        !IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), ArrayExpr))
+        return NULL;
+    v = linitial_node(Var, op->args);
+    arr = lsecond_node(ArrayExpr, op->args);
+    if (v->varno != 1 || v->varlevelsup || v->varattno != a->device_att ||
+        !sc_integer_type(v->vartype) || !sc_integer_type(arr->element_typeid) ||
+        arr->multidims || list_length(arr->elements) > 256)
+        return NULL;
+    family = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
+    if (get_op_opfamily_strategy(op->opno, family) != BTEqualStrategyNumber)
+        return NULL;
+    foreach(cell, arr->elements)
+    {
+        Node *item = lfirst(cell);
+        Expr *key;
+
+        /* IN (1,2) on int8 has implicit widening casts on each item.
+         * The integer key is unchanged. Never unwrap a narrowing cast. */
+        if (IsA(item, FuncExpr))
+        {
+            FuncExpr *cast = (FuncExpr *) item;
+
+            if (cast->funcformat == COERCE_IMPLICIT_CAST &&
+                (cast->funcid == F_INT8_INT4 || cast->funcid == F_INT8_INT2 ||
+                 cast->funcid == F_INT4_INT2))
+                item = linitial(cast->args);
+        }
+        key = filter_key(a, item);
+        if (!key)
+            return NULL;
+        keys = lappend(keys, key);
+    }
+    return keys ? device_test(a, keys) : NULL;
+}
+
+static bool
+collect_filters(Archive *a, Node *expr, List **program, Node **devices)
+{
+    Var *v;
+    int strategy;
+    Expr *key;
+
+    if (is_andclause(expr))
+    {
+        ListCell *cell;
+        bool safe = true;
+
+        foreach(cell, ((BoolExpr *) expr)->args)
+            if (!collect_filters(a, lfirst(cell), program, devices))
+                safe = false;
+        return safe;
+    }
+    if (IsA(expr, ScalarArrayOpExpr))
+    {
+        *devices = make_and_qual(*devices, device_list(a, (ScalarArrayOpExpr *) expr));
+        return false;
+    }
+    if (IsA(expr, NullTest))
+    {
+        NullTest *test = (NullTest *) expr;
+
+        if (test->argisrow || !IsA(test->arg, Var))
+            return false;
+        v = (Var *) test->arg;
+        strategy = test->nulltesttype == IS_NULL ? SC_IS_NULL : SC_IS_NOT_NULL;
+        key = int8_const(0);
+    }
+    else if (IsA(expr, OpExpr))
+    {
+        OpExpr *op = (OpExpr *) expr;
+        Node *bound;
+        Oid oid = op->opno;
+        Oid family;
+        Oid type;
+
+        if (list_length(op->args) != 2 || oid >= FirstNormalObjectId)
+            return false;
+        if (IsA(linitial(op->args), Var))
+        {
+            v = linitial_node(Var, op->args);
+            bound = lsecond(op->args);
+        }
+        else if (IsA(lsecond(op->args), Var))
+        {
+            v = lsecond_node(Var, op->args);
+            bound = linitial(op->args);
+            oid = get_commutator(oid);
+        }
+        else
+            return false;
+        type = exprType(bound);
+        if (!OidIsValid(oid) || oid >= FirstNormalObjectId ||
+            !sc_ordered_type(v->vartype) ||
+            (type != v->vartype && !(sc_integer_type(type) && sc_integer_type(v->vartype))))
+            return false;
+        family = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
+        strategy = get_op_opfamily_strategy(oid, family);
+        if (strategy < BTLessStrategyNumber || strategy > BTGreaterStrategyNumber)
+            return false;
+        key = filter_key(a, bound);
+        if (!key)
+            return false;
+    }
+    else
+        return false;
+
+    if (v->varno != 1 || v->varlevelsup || v->varattno <= 0 ||
+        v->varattno > list_length(a->cold->targetList))
+        return false;
+    if (enable_device_index && a->device_ids && v->varattno == a->device_att &&
+        strategy == BTEqualStrategyNumber && sc_integer_type(v->vartype))
+        *devices = make_and_qual(*devices, device_test(a, list_make1(copyObject(key))));
+    if (list_length(*program) >= 3 * SC_MAX_FILTERS)
+        return false;
+    *program = list_concat(*program, list_make3(int8_const(v->varattno),
+                                                int8_const(strategy), key));
+    return true;
+}
+
+static void
+push_filters(Query *q, Archive *a)
+{
+    Oid arg = ANYELEMENTOID;
+    Node *devices = NULL;
+    List *program = NIL;
+    Const *mask;
+    bool safe;
+
+    if (a->unnest || list_length(a->read->args) != 12 || !q->jointree->quals ||
+        q->hasSubLinks || q->cteList || q->hasTargetSRFs ||
+        ((!enable_late || !enable_projection) && (!enable_device_index || !a->device_ids)) ||
+        contain_volatile_functions(q->jointree->quals))
+        return;
+    a->key_func = LookupFuncName(list_make2(makeString("sensor_compress"),
+                                           makeString("_archive_key")), 1, &arg, true);
+    if (!OidIsValid(a->key_func) ||
+        getExtensionOfObject(ProcedureRelationId, a->key_func) != get_extension_oid("sensor_compress", true))
+        return;
+    safe = collect_filters(a, q->jointree->quals, &program, &devices);
+    if (devices)
+        a->cold->jointree->quals = make_and_qual(a->cold->jointree->quals, devices);
+    mask = list_nth_node(Const, a->read->args, 7);
+    if (safe && program && enable_late && !mask->constisnull)
+        lfirst(list_nth_cell(a->read->args, 9)) = int8_array(program);
+}
+
 static PlannedStmt *
 archive_planner(Query *parse, const char *text, int options, ParamListInfo params)
 {
-    if (enable_archive_stats && parse->commandType == CMD_SELECT &&
-        (parse->hasAggs || (parse->jointree && parse->jointree->quals)) &&
+    if ((enable_archive_stats || enable_projection || enable_device_index) &&
+        parse->commandType == CMD_SELECT &&
+        parse->jointree &&
         one_source(parse) &&
         linitial_node(RangeTblEntry, parse->rtable)->rtekind == RTE_SUBQUERY &&
         linitial_node(RangeTblEntry, parse->rtable)->relkind == RELKIND_VIEW)
@@ -761,24 +1079,71 @@ archive_planner(Query *parse, const char *text, int options, ParamListInfo param
 
         if (match_archive(candidate, &a))
         {
-            if (candidate->hasAggs && simple_select(candidate) &&
-                rewrite_aggregates(candidate, a))
-                parse = candidate;
-            else
+            project_columns(candidate, &a);
+            if (!(enable_archive_stats && candidate->hasAggs && simple_select(candidate) &&
+                  rewrite_aggregates(candidate, a)) && candidate->jointree->quals)
             {
-                Node *filter = block_filter(&a, candidate->jointree->quals);
-
-                if (filter)
-                {
-                    a.cold->jointree->quals = filter;
-                    parse = candidate;
-                }
+                if (enable_archive_stats && !contain_volatile_functions(candidate->jointree->quals))
+                    a.cold->jointree->quals = block_filter(&a, candidate->jointree->quals);
+                push_filters(candidate, &a);
             }
+            parse = candidate;
         }
     }
     if (previous_planner)
         return previous_planner(parse, text, options, params);
     return standard_planner(parse, text, options, params);
+}
+
+/* Most bytes reside in TOAST. The main fork alone is often too small for
+ * PostgreSQL to propose a parallel scan, even with thousands of streams.
+ * Offer a partial path for the exact LATERAL input only. Leave serial and
+ * index paths, costs, snapshots and worker allocation to the core planner. */
+static void
+archive_paths(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
+{
+    ListCell *cell;
+
+    if (previous_paths)
+        previous_paths(root, rel, rti, rte);
+    if (!parallel_min_blocks || !max_parallel_workers_per_gather ||
+        rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION ||
+        rte->tablesample || !rel->consider_parallel || rel->partial_pathlist ||
+        rel->lateral_relids || rel->rel_parallel_workers >= 0 ||
+        rel->rows < parallel_min_blocks || rel->pages < 2 || IS_DUMMY_REL(rel))
+        return;
+    foreach(cell, root->parse->rtable)
+    {
+        RangeTblEntry *other = lfirst_node(RangeTblEntry, cell);
+        RangeTblFunction *rtf;
+        FuncExpr *fn;
+        Var *payload;
+        Node *stub;
+        int workers;
+
+        if (other->rtekind != RTE_FUNCTION || !other->lateral ||
+            list_length(other->functions) != 1)
+            continue;
+        rtf = linitial_node(RangeTblFunction, other->functions);
+        if (!IsA(rtf->funcexpr, FuncExpr))
+            continue;
+        fn = (FuncExpr *) rtf->funcexpr;
+        if ((list_length(fn->args) != 9 && list_length(fn->args) != 12) ||
+            !IsA(linitial(fn->args), Var) ||
+            strcmp(get_func_name(fn->funcid), "_archive_rows") ||
+            get_func_namespace(fn->funcid) != get_namespace_oid("sensor_compress", true))
+            continue;
+        payload = linitial_node(Var, fn->args);
+        stub = list_nth(fn->args, 8);
+        if (payload->varno != rti || payload->varattno != 7 || payload->varlevelsup ||
+            !IsA(stub, Const) || ((Const *) stub)->constisnull ||
+            DatumGetBool(((Const *) stub)->constvalue))
+            continue;
+        workers = Min(max_parallel_workers_per_gather, 4);
+        workers = Min(workers, (int) Min(rel->rows / parallel_min_blocks + 1, 4));
+        add_partial_path(rel, create_seqscan_path(root, rel, NULL, workers));
+        break;
+    }
 }
 
 PGDLLEXPORT void _PG_init(void);
@@ -789,6 +1154,23 @@ _PG_init(void)
     DefineCustomBoolVariable("sensor_compress.enable_archive_stats",
                              "Use block statistics for archive pruning and simple aggregates.",
                              NULL, &enable_archive_stats, true, PGC_USERSET,
+                             0, NULL, NULL, NULL);
+    sc_init_columns();
+    DefineCustomBoolVariable("sensor_compress.enable_archive_late_materialization",
+                             "Select qualifying archive row numbers before decoding output columns.",
+                             NULL, &enable_late, true, PGC_USERSET, 0, NULL, NULL, NULL);
+    DefineCustomBoolVariable("sensor_compress.enable_archive_device_index",
+                             "Use exact device membership to prune archive blocks.",
+                             NULL, &enable_device_index, true, PGC_USERSET, 0, NULL, NULL, NULL);
+    DefineCustomIntVariable("sensor_compress.archive_parallel_min_blocks",
+                            "Minimum estimated blocks for an extra parallel path (0 disables).",
+                            NULL, &parallel_min_blocks, 64, 0, INT_MAX, PGC_USERSET,
+                            0, NULL, NULL, NULL);
+    previous_paths = set_rel_pathlist_hook;
+    set_rel_pathlist_hook = archive_paths;
+    DefineCustomBoolVariable("sensor_compress.enable_archive_projection",
+                             "Fetch only required archive columns when safe.",
+                             NULL, &enable_projection, true, PGC_USERSET,
                              0, NULL, NULL, NULL);
     previous_planner = planner_hook;
     planner_hook = archive_planner;

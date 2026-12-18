@@ -1,9 +1,10 @@
 EXTENSION = sensor_compress
 MODULE_big = sensor_compress
-OBJS = sensor_compress.o indexed.o mqtt.o archive_stats.o
+OBJS = sensor_compress.o indexed.o mqtt.o archive_stats.o archive_columns.o
 DATA = sensor_compress--1.0.sql sensor_compress--1.0--1.1.sql sensor_compress--1.1--1.2.sql \
-       sensor_compress--1.2--1.3.sql sensor_compress--1.3--1.4.sql
-REGRESS = sensor_compress upgrade mqtt archive archive_stats archive_pruning
+       sensor_compress--1.2--1.3.sql sensor_compress--1.3--1.4.sql sensor_compress--1.4--1.5.sql \
+       sensor_compress--1.5--1.6.sql
+REGRESS = sensor_compress upgrade mqtt archive archive_stats archive_pruning archive_columns archive_filters
 SHLIB_LINK += -lzstd -lm
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)

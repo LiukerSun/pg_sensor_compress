@@ -5,7 +5,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-    build-essential postgresql-server-dev-18 libzstd-dev > /tmp/apt-log ||
+    build-essential postgresql-server-dev-18 libzstd-dev python3 > /tmp/apt-log ||
     { tail -100 /tmp/apt-log; exit 1; }
 
 export PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
@@ -43,6 +43,16 @@ runuser -u postgres -- make PG_CONFIG="$PG_CONFIG" with_llvm=no \
     cat regression.diffs /tmp/pg.log
     exit 1
 }
+runuser -u postgres -- python3 -B ci/archive_roundtrip.py
+# Exercise the installed package on small disposable fixtures. Timing
+# thresholds belong to isolated candidate measurements, never shared CI.
+runuser -u postgres -- python3 -B benchmarks/candidate_scale.py \
+    --candidate-version "$EXT_VERSION" --rows 100000 200000 --output /tmp/scale.json
+runuser -u postgres -- python3 -B benchmarks/candidate_memory.py \
+    --candidate-version "$EXT_VERSION" --clients 1 2 --budgets 0 1 16 --output /tmp/memory.json
+runuser -u postgres -- python3 -B benchmarks/candidate_mixed.py \
+    --candidate-version "$EXT_VERSION" --seconds 2 --output /tmp/mixed.json
+python3 -B benchmarks/check_candidate.py /tmp/scale.json /tmp/mixed.json /tmp/memory.json
 runuser -u postgres -- createdb baseline
 runuser -u postgres -- createdb realtime
 runuser -u postgres -- psql -Xw -v ON_ERROR_STOP=1 -d realtime \

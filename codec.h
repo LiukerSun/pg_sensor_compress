@@ -3,6 +3,7 @@
 
 #include "postgres.h"
 #include "funcapi.h"
+#include "catalog/pg_type_d.h"
 #include "lib/stringinfo.h"
 #include "port/pg_bswap.h"
 #include <math.h>
@@ -13,6 +14,24 @@
 #define HEADER_SIZE 8
 #define SCALE 1000000000.0
 #define MAX_GRID INT64CONST(4503599627370496)
+
+/* Private planner/reader protocol. Strategies 1..5 are the built-in
+ * btree strategies, never a function pointer or a catalog lookup. */
+#define SC_MAX_FILTERS 16
+#define SC_IS_NULL 6
+#define SC_IS_NOT_NULL 7
+static inline bool
+sc_integer_type(Oid type)
+{
+    return type == INT2OID || type == INT4OID || type == INT8OID;
+}
+
+static inline bool
+sc_ordered_type(Oid type)
+{
+    return sc_integer_type(type) || type == DATEOID ||
+        type == TIMESTAMPOID || type == TIMESTAMPTZOID;
+}
 
 typedef struct
 {
@@ -39,6 +58,7 @@ typedef struct
 } ScanStats;
 
 pg_noreturn void sc_corrupt(void);
+void sc_init_columns(void);
 bytea *sc_pack_arrays(const int64 *times, const double *values, int n, bool legacy, bool seek);
 void sc_scan_block(Datum arg, ScanStats *scan);
 bytea *sc_compress_body(const char *tag, const char *src, Size len, int level);

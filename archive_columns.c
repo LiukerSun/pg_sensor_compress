@@ -1,0 +1,1007 @@
+/* SCC1: independent, checksummed binary columns in an EXTERNAL bytea.
+ * The planner supplies a conservative mask. A plain view always reads all
+ * fields. Offsets derive from checked lengths, never from Datum pointers. */
+#include "postgres.h"
+#include "access/detoast.h"
+#include "access/htup_details.h"
+#include "access/parallel.h"
+#include "access/stratnum.h"
+#include "access/xact.h"
+#include "catalog/pg_type_d.h"
+#include "lib/ilist.h"
+#include "libpq/pqformat.h"
+#include "mb/pg_wchar.h"
+#include "miscadmin.h"
+#include "port/pg_crc32c.h"
+#include "portability/instr_time.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
+#include "utils/fmgroids.h"
+#include "utils/fmgrprotos.h"
+#include "utils/guc.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/typcache.h"
+#include "codec.h"
+
+PG_FUNCTION_INFO_V1(sc_columnar_supported);
+PG_FUNCTION_INFO_V1(sc_binary_size);
+PG_FUNCTION_INFO_V1(sc_column_encode);
+PG_FUNCTION_INFO_V1(sc_archive_rows);
+PG_FUNCTION_INFO_V1(sc_archive_key);
+PG_FUNCTION_INFO_V1(sc_archive_metrics);
+PG_FUNCTION_INFO_V1(sc_archive_cache_clear);
+
+#define PREFIX 16              /* magic, directory CRC, rows, columns */
+#define ENTRY 16               /* wire type, typmod, raw and packed sizes */
+#define MAX_ROWS 100000
+#define BUCKETS 512
+
+/* Only these built-ins are allowed in the parallel reader. Array positions
+ * are permanent wire IDs. Never reorder, even when adding new types. */
+static const Oid wire_types[] = {
+    InvalidOid, BOOLOID, INT2OID, INT4OID, INT8OID, FLOAT4OID, FLOAT8OID,
+    DATEOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, NUMERICOID,
+    TEXTOID, VARCHAROID, BPCHAROID, BYTEAOID, UUIDOID
+};
+
+typedef struct
+{
+    uint64 requests, packed, decoded, raw, restored;
+    int32 last_offset, last_length;
+} ColumnStats;
+
+typedef struct
+{
+    uint64 blocks, headers, legacy, full, placeholders, external;
+    uint64 filtered, scanned, selected, empty, skipped, filter_columns, filter_ns;
+    uint64 hits, misses, bypasses, evictions, invalidations, reused;
+    uint64 size_ns, encode_ns, compress_ns, decompress_ns, restore_ns, emit_ns;
+    ColumnStats col[MaxTupleAttributeNumber];
+} Metrics;
+
+static Metrics metrics;
+static bool enable_cache;
+static bool enable_writes;
+static bool enable_timing;
+static int cache_kb;
+static Size used_bytes;
+static int entries;
+static dlist_head lru;
+static dlist_head buckets[BUCKETS];
+
+static inline instr_time
+timer_start(void)
+{
+    instr_time start;
+
+    INSTR_TIME_SET_ZERO(start);
+    if (enable_timing)
+        INSTR_TIME_SET_CURRENT(start);
+    return start;
+}
+
+static inline void
+timer_stop(instr_time start, uint64 *nanoseconds)
+{
+    if (enable_timing)
+    {
+        instr_time end;
+
+        INSTR_TIME_SET_CURRENT(end);
+        INSTR_TIME_SUBTRACT(end, start);
+        *nanoseconds += INSTR_TIME_GET_NANOSEC(end);
+    }
+}
+
+typedef struct
+{
+    MemoryContext context;
+    dlist_node recent, bucket;
+    Size bytes;
+    Oid role, rowtype, type;
+    int att, typmod, nrows, rawlen;
+    bytea *packed;
+    bool compact;
+    Datum *values;
+    bool *nulls;
+} Vector;
+
+typedef struct
+{
+    int att;
+    int strategy;
+    int64 bound;
+    bool isnull;
+} RowFilter;
+
+static inline int64
+ordered_value(Oid type, Datum value)
+{
+    switch (type)
+    {
+        case INT2OID: return DatumGetInt16(value);
+        case INT4OID:
+        case DATEOID: return DatumGetInt32(value);
+        case INT8OID:
+        case TIMESTAMPOID:
+        case TIMESTAMPTZOID: return DatumGetInt64(value);
+        default:
+            ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
+                            errmsg("unsupported archive predicate type")));
+    }
+    pg_unreachable();
+}
+
+Datum
+sc_archive_key(PG_FUNCTION_ARGS)
+{
+    Oid type = get_fn_expr_argtype(fcinfo->flinfo, 0);
+
+    PG_RETURN_INT64(ordered_value(type, PG_GETARG_DATUM(0)));
+}
+
+/* The SQL reader is callable directly. Validate every index and strategy
+ * before using the program, even though the hook normally builds it. */
+static int
+parse_filters(ArrayType *program, TupleDesc desc, bytea *mask, RowFilter *filters)
+{
+    Datum *values;
+    bool *nulls;
+    int len;
+
+    if (!program)
+        return 0;
+    if (!mask || ARR_NDIM(program) != 1 || ARR_ELEMTYPE(program) != INT8OID ||
+        ARR_DIMS(program)[0] > SC_MAX_FILTERS * 3 || ARR_DIMS(program)[0] % 3)
+        sc_corrupt();
+    deconstruct_array(program, INT8OID, 8, FLOAT8PASSBYVAL, TYPALIGN_DOUBLE,
+                      &values, &nulls, &len);
+    for (int i = 0; i < len; i += 3)
+    {
+        RowFilter *filter = &filters[i/3];
+        int64 att, strategy;
+
+        if (nulls[i] || nulls[i+1])
+            sc_corrupt();
+        att = DatumGetInt64(values[i]);
+        strategy = DatumGetInt64(values[i+1]);
+        if (att < 1 || att > desc->natts || !VARDATA_ANY(mask)[att-1] ||
+            strategy < BTLessStrategyNumber || strategy > SC_IS_NOT_NULL ||
+            (strategy <= BTGreaterStrategyNumber &&
+             !sc_ordered_type(TupleDescAttr(desc, att-1)->atttypid)))
+            sc_corrupt();
+        filter->att = att-1;
+        filter->strategy = strategy;
+        filter->isnull = nulls[i+2];
+        filter->bound = filter->isnull ? 0 : DatumGetInt64(values[i+2]);
+    }
+    return len/3;
+}
+
+/* Refine the ordered row number list in place. The NULL result of a
+ * strict comparison cannot pass a WHERE conjunction. */
+static int
+select_rows(Vector *v, const RowFilter *f, int *rows, int count)
+{
+    int kept = 0;
+
+    for (int i = 0; i < count; ++i)
+    {
+        int r = rows[i];
+        bool match;
+        int64 x;
+
+        if (f->strategy == SC_IS_NULL || f->strategy == SC_IS_NOT_NULL)
+            match = v->nulls[r] == (f->strategy == SC_IS_NULL);
+        else
+        {
+            if (f->isnull || v->nulls[r])
+                continue;
+            x = ordered_value(v->type, v->values[r]);
+            switch (f->strategy)
+            {
+                case BTLessStrategyNumber: match = x < f->bound; break;
+                case BTLessEqualStrategyNumber: match = x <= f->bound; break;
+                case BTEqualStrategyNumber: match = x == f->bound; break;
+                case BTGreaterEqualStrategyNumber: match = x >= f->bound; break;
+                case BTGreaterStrategyNumber: match = x > f->bound; break;
+                default: sc_corrupt();
+            }
+        }
+        if (match)
+            rows[kept++] = r;
+    }
+    return kept;
+}
+
+static inline uint32
+read32(const char *src)
+{
+    uint32 val;
+
+    memcpy(&val, src, 4);
+    return pg_ntoh32(val);
+}
+
+static uint32
+directory_crc(const char *data, int len)
+{
+    pg_crc32c crc;
+
+    INIT_CRC32C(crc);
+    COMP_CRC32C(crc, data + 8, len - 8);
+    FIN_CRC32C(crc);
+    return pg_hton32(crc);
+}
+
+static int
+wire_type(Oid oid)
+{
+    for (int i = 1; i < lengthof(wire_types); ++i)
+        if (wire_types[i] == oid)
+            return i;
+    return 0;
+}
+
+static bool
+supported(TupleDesc desc)
+{
+    if (GetDatabaseEncoding() != PG_UTF8 || desc->natts < 1)
+        return false;
+    for (int i = 0; i < desc->natts; ++i)
+    {
+        Form_pg_attribute a = TupleDescAttr(desc, i);
+
+        if (a->attisdropped || !wire_type(a->atttypid))
+            return false;
+    }
+    return true;
+}
+
+Datum
+sc_columnar_supported(PG_FUNCTION_ARGS)
+{
+    TupleDesc desc = lookup_rowtype_tupdesc(PG_GETARG_OID(0), -1);
+    bool result = supported(desc);
+
+    ReleaseTupleDesc(desc);
+    PG_RETURN_BOOL(result);
+}
+
+static void
+deform(Datum row, TupleDesc desc, Datum *values, bool *nulls)
+{
+    HeapTupleData tuple = {0};
+
+    tuple.t_data = DatumGetHeapTupleHeader(row);
+    tuple.t_len = HeapTupleHeaderGetDatumLength(tuple.t_data);
+    heap_deform_tuple(&tuple, desc, values, nulls);
+}
+
+/* Fixed-width wire values use the native PostgreSQL binary protocol width.
+ * Text and bytea store the server bytes, independent of client_encoding. */
+static Size
+value_size(Form_pg_attribute a, Datum value)
+{
+    if (a->attlen > 0)
+        return a->attlen;
+    if (a->atttypid == NUMERICOID)
+    {
+        bytea *sent = DatumGetByteaP(DirectFunctionCall1(numeric_send, value));
+        Size size = VARSIZE(sent);
+
+        pfree(sent);
+        return size;
+    }
+    return toast_raw_datum_size(value);
+}
+
+Datum
+sc_binary_size(PG_FUNCTION_ARGS)
+{
+    instr_time start = timer_start();
+    Oid type = get_fn_expr_argtype(fcinfo->flinfo, 0);
+    TupleDesc desc = lookup_rowtype_tupdesc(type, -1);
+    Datum values[MaxTupleAttributeNumber];
+    bool nulls[MaxTupleAttributeNumber];
+    Size size = desc->natts;     /* at most one presence byte per column */
+
+    if (!supported(desc))
+        elog(ERROR, "unsupported archive row descriptor");
+    deform(PG_GETARG_DATUM(0), desc, values, nulls);
+    for (int i = 0; i < desc->natts; ++i)
+        if (!nulls[i])
+            size += value_size(TupleDescAttr(desc, i), values[i]);
+    ReleaseTupleDesc(desc);
+    if (size > MAX_BYTES)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("binary archive row exceeds 8 MiB")));
+    timer_stop(start, &metrics.size_ns);
+    PG_RETURN_INT32(size);
+}
+
+static void
+write_value(StringInfo dst, Form_pg_attribute a, Datum v)
+{
+    if (a->attlen < 0)
+    {
+        bytea *b = a->atttypid == NUMERICOID
+            ? DatumGetByteaP(DirectFunctionCall1(numeric_send, v)) : DatumGetByteaPP(v);
+        int len = VARSIZE_ANY_EXHDR(b);
+
+        pq_sendint32(dst, len);
+        appendBinaryStringInfo(dst, VARDATA_ANY(b), len);
+        return;
+    }
+    switch (a->attlen)
+    {
+        case 1: pq_sendbyte(dst, DatumGetBool(v)); break;
+        case 2: pq_sendint16(dst, DatumGetInt16(v)); break;
+        case 4: pq_sendint32(dst, DatumGetUInt32(v)); break;
+        case 8: pq_sendint64(dst, DatumGetInt64(v)); break;
+        case 16: appendBinaryStringInfo(dst, DatumGetPointer(v), 16); break;
+        default: sc_corrupt();
+    }
+}
+
+Datum
+sc_column_encode(PG_FUNCTION_ARGS)
+{
+    instr_time start = timer_start();
+    ArrayType *array = PG_GETARG_ARRAYTYPE_P(0);
+    TupleDesc desc = lookup_rowtype_tupdesc(ARR_ELEMTYPE(array), -1);
+    int n = ArrayGetNItems(ARR_NDIM(array), ARR_DIMS(array));
+    int width = desc->natts;
+    int bitmap = (n + 7) / 8;
+    int header = PREFIX + width * ENTRY;
+    Size total = (Size) bitmap * width;
+    MemoryContext temp;
+    StringInfoData *columns;
+    StringInfoData out;
+    Datum *rows;
+    bool *absent;
+    uint32 crc;
+
+    if ((Size) n * width > MAX_BYTES || ARR_NDIM(array) != 1 || ARR_LBOUND(array)[0] != 1 ||
+        n < 1 || n > MAX_ROWS || !supported(desc))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("invalid binary archive input")));
+    deconstruct_array(array, ARR_ELEMTYPE(array), -1, false, TYPALIGN_DOUBLE,
+                      &rows, &absent, &n);
+    columns = palloc(sizeof(StringInfoData) * width);
+    for (int i = 0; i < width; ++i)
+    {
+        initStringInfo(&columns[i]);
+        enlargeStringInfo(&columns[i], bitmap);
+        memset(columns[i].data, 0, bitmap);
+        columns[i].len = bitmap;
+    }
+    temp = AllocSetContextCreate(CurrentMemoryContext, "archive encode row", ALLOCSET_SMALL_SIZES);
+    for (int r = 0; r < n; ++r)
+    {
+        MemoryContext old = MemoryContextSwitchTo(temp);
+        Datum values[MaxTupleAttributeNumber];
+        bool nulls[MaxTupleAttributeNumber];
+
+        CHECK_FOR_INTERRUPTS();
+        if (absent[r])
+            sc_corrupt();
+        deform(rows[r], desc, values, nulls);
+        for (int i = 0; i < width; ++i)
+        {
+            StringInfo dst = &columns[i];
+            int before = dst->len;
+
+            if (nulls[i])
+                continue;
+            dst->data[r / 8] |= 1 << (r % 8);
+            write_value(dst, TupleDescAttr(desc, i), values[i]);
+            total += dst->len - before;
+            if (total > MAX_BYTES)
+                ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                                errmsg("binary archive exceeds 8 MiB")));
+        }
+        MemoryContextSwitchTo(old);
+        MemoryContextReset(temp);
+    }
+    MemoryContextDelete(temp);
+    timer_stop(start, &metrics.encode_ns);
+    start = timer_start();
+
+    pq_begintypsend(&out);
+    appendBinaryStringInfo(&out, "SCC1", 4);
+    pq_sendint32(&out, 0);
+    pq_sendint32(&out, n);
+    pq_sendint32(&out, width);
+    for (int i = 0; i < width; ++i)
+    {
+        Form_pg_attribute a = TupleDescAttr(desc, i);
+        bytea *b = sc_compress_body("SCV1", columns[i].data, columns[i].len, 9);
+
+        pq_sendint32(&out, wire_type(a->atttypid));
+        pq_sendint32(&out, a->atttypmod);
+        pq_sendint32(&out, columns[i].len);
+        pq_sendint32(&out, VARSIZE(b) - VARHDRSZ);
+        pfree(columns[i].data);
+        columns[i].data = (char *) b;
+    }
+    crc = directory_crc(out.data + VARHDRSZ, header);
+    memcpy(out.data + VARHDRSZ + 4, &crc, 4);
+    for (int i = 0; i < width; ++i)
+    {
+        bytea *b = (bytea *) columns[i].data;
+
+        appendBinaryStringInfo(&out, VARDATA(b), VARSIZE(b) - VARHDRSZ);
+        pfree(b);
+    }
+    ReleaseTupleDesc(desc);
+    timer_stop(start, &metrics.compress_ns);
+    PG_RETURN_BYTEA_P(pq_endtypsend(&out));
+}
+
+/* A cached vector owns its Datums. Detach it during use, so neither an
+ * eviction nor ERROR during another column's decode can leave dangling
+ * pointers. The query's scratch context then owns cleanup on every error. */
+static void
+detach(Vector *v)
+{
+    dlist_delete(&v->recent);
+    dlist_delete(&v->bucket);
+    used_bytes -= v->bytes;
+    --entries;
+}
+
+static void
+trim_cache(Size limit)
+{
+    while (used_bytes > limit)
+    {
+        Vector *v = dlist_tail_element(Vector, recent, &lru);
+
+        detach(v);
+        MemoryContextDelete(v->context);
+        ++metrics.evictions;
+    }
+}
+
+static void
+clear_cache(void)
+{
+    metrics.invalidations += entries;
+    trim_cache(0);
+}
+
+static void
+assign_cache(bool enabled, void *extra)
+{
+    if (!enabled)
+        clear_cache();
+}
+
+static void
+assign_budget(int kb, void *extra)
+{
+    trim_cache((Size) kb * 1024);
+}
+
+void
+sc_init_columns(void)
+{
+    dlist_init(&lru);
+    for (int i = 0; i < BUCKETS; ++i)
+        dlist_init(&buckets[i]);
+    DefineCustomBoolVariable("sensor_compress.enable_columnar_writes",
+                             "Write SCC1 on eligible, configured archives.", NULL,
+                             &enable_writes, true, PGC_USERSET, 0, NULL, NULL, NULL);
+    DefineCustomBoolVariable("sensor_compress.enable_archive_timing",
+                             "Collect binary codec phase timings for this backend.", NULL,
+                             &enable_timing, false, PGC_USERSET, 0, NULL, NULL, NULL);
+    DefineCustomBoolVariable("sensor_compress.enable_archive_cache",
+                             "Cache decoded archive columns in this backend.", NULL,
+                             &enable_cache, false, PGC_USERSET, 0, NULL, assign_cache, NULL);
+    DefineCustomIntVariable("sensor_compress.archive_cache_kb",
+                            "Maximum retained column memory per backend.", NULL,
+                            &cache_kb, 16384, 0, 1048576, PGC_USERSET, GUC_UNIT_KB,
+                            NULL, assign_budget, NULL);
+}
+
+Datum
+sc_archive_cache_clear(PG_FUNCTION_ARGS)
+{
+    int count = entries;
+
+    clear_cache();
+    PG_RETURN_INT32(count);
+}
+
+static dlist_head *
+bucket_for(bytea *packed, int att)
+{
+    /* CRC is an index hint only. Compare every visible byte on hits. */
+    return &buckets[(read32(VARDATA(packed) + 4) ^ att) % BUCKETS];
+}
+
+static void
+retain(Vector *v)
+{
+    Size limit = (Size) cache_kb * 1024;
+
+    if (!v->packed)
+        return;
+    v->bytes = MemoryContextMemAllocated(v->context, true);
+    if (v->bytes > limit)
+    {
+        ++metrics.bypasses;
+        return;
+    }
+    trim_cache(limit - v->bytes);
+    MemoryContextSetParent(v->context, TopMemoryContext);
+    dlist_push_head(&lru, &v->recent);
+    dlist_push_head(bucket_for(v->packed, v->att), &v->bucket);
+    used_bytes += v->bytes;
+    ++entries;
+}
+
+static Datum
+read_value(Form_pg_attribute a, StringInfo src)
+{
+    int len = a->attlen;
+    const char *p;
+
+    if (len < 0)
+        len = pq_getmsgint(src, 4);
+    if (len < 0 || len > src->len - src->cursor)
+        sc_corrupt();
+    p = pq_getmsgbytes(src, len);
+    switch (a->atttypid)
+    {
+        case BOOLOID:
+            if (*p != 0 && *p != 1)
+                sc_corrupt();
+            return BoolGetDatum(*p);
+        case INT2OID:
+        {
+            uint16 u;
+
+            memcpy(&u, p, 2);
+            return Int16GetDatum((int16) pg_ntoh16(u));
+        }
+        case INT4OID:
+        case FLOAT4OID:
+            return Int32GetDatum((int32) read32(p));
+        case INT8OID:
+        case FLOAT8OID:
+        {
+            uint64 u;
+
+            memcpy(&u, p, 8);
+            return Int64GetDatum((int64) pg_ntoh64(u));
+        }
+        case TEXTOID:
+        case VARCHAROID:
+        case BPCHAROID:
+            if (!pg_verify_mbstr(PG_UTF8, p, len, true))
+                sc_corrupt();
+            if (a->atttypmod >= VARHDRSZ)
+            {
+                int chars = pg_mbstrlen_with_len(p, len);
+
+                if (chars > a->atttypmod - VARHDRSZ ||
+                    (a->atttypid == BPCHAROID && chars != a->atttypmod - VARHDRSZ))
+                    sc_corrupt();
+            }
+            return PointerGetDatum(cstring_to_text_with_len(p, len));
+        case BYTEAOID:
+            return PointerGetDatum(cstring_to_text_with_len(p, len));
+        case UUIDOID:
+        {
+            char *copy = palloc(16);
+
+            memcpy(copy, p, 16);
+            return PointerGetDatum(copy);
+        }
+        default:
+        {
+            StringInfoData field;
+            Datum result;
+            PGFunction recv;
+
+            switch (a->atttypid)
+            {
+                case NUMERICOID: recv = numeric_recv; break;
+                case DATEOID: recv = date_recv; break;
+                case TIMEOID: recv = time_recv; break;
+                case TIMESTAMPOID: recv = timestamp_recv; break;
+                case TIMESTAMPTZOID: recv = timestamptz_recv; break;
+                default: sc_corrupt();
+            }
+            initReadOnlyStringInfo(&field, unconstify(char *, p), len);
+            result = DirectFunctionCall3(recv, PointerGetDatum(&field),
+                                         ObjectIdGetDatum(InvalidOid),
+                                         Int32GetDatum(a->atttypmod));
+            if (field.cursor != len)
+                sc_corrupt();
+            return result;
+        }
+    }
+}
+
+static Vector *
+decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
+              int att, int n, ColumnStats *stats, const int *rows, int kept)
+{
+    MemoryContext context, old;
+    Vector *v;
+    bytea *raw;
+    instr_time start;
+    StringInfoData src;
+    int next = 0;
+    bool cache = enable_cache && cache_kb > 0 && !IsParallelWorker() && !IsInParallelMode() &&
+        (Size) n * (sizeof(Datum) + sizeof(bool)) + VARSIZE(packed) <= (Size) cache_kb * 1024;
+
+    if (cache)
+    {
+        dlist_iter it;
+
+        dlist_foreach(it, bucket_for(packed, att))
+        {
+            v = dlist_container(Vector, bucket, it.cur);
+            if (v->att == att && v->rowtype == rowtype && v->role == GetUserId() &&
+                v->type == a->atttypid && v->typmod == a->atttypmod &&
+                v->nrows == n && v->rawlen == rawlen &&
+                VARSIZE(v->packed) == VARSIZE(packed) &&
+                memcmp(VARDATA(v->packed), VARDATA(packed), VARSIZE(packed) - VARHDRSZ) == 0)
+            {
+                detach(v);
+                MemoryContextSetParent(v->context, CurrentMemoryContext);
+                ++metrics.hits;
+                metrics.reused += rawlen;
+                return v;
+            }
+        }
+        ++metrics.misses;
+        /* A hit is a complete vector, so it can be indexed by any row
+         * list. Never insert or promote a newly decoded sparse vector. */
+        if (kept < n)
+        {
+            ++metrics.bypasses;
+            cache = false;
+        }
+    }
+    else
+        ++metrics.bypasses;
+
+    start = timer_start();
+    raw = sc_decompress_body("SCV1", PointerGetDatum(packed), rawlen);
+    timer_stop(start, &metrics.decompress_ns);
+    start = timer_start();
+    if (VARSIZE(raw) != rawlen + VARHDRSZ)
+        sc_corrupt();
+    initReadOnlyStringInfo(&src, VARDATA(raw), rawlen);
+    src.cursor = (n + 7) / 8;
+    ++stats->decoded;
+    stats->raw += rawlen;
+    context = AllocSetContextCreate(CurrentMemoryContext, "archive vector", ALLOCSET_SMALL_SIZES);
+    old = MemoryContextSwitchTo(context);
+    v = palloc0(sizeof(Vector));
+    v->context = context;
+    v->role = GetUserId();
+    v->rowtype = rowtype;
+    v->att = att;
+    v->type = a->atttypid;
+    v->typmod = a->atttypmod;
+    v->nrows = n;
+    v->rawlen = rawlen;
+    v->compact = kept < n;
+    v->values = palloc0(sizeof(Datum) * kept);
+    v->nulls = palloc(sizeof(bool) * kept);
+    if (cache)
+    {
+        v->packed = palloc(VARSIZE(packed));
+        memcpy(v->packed, packed, VARSIZE(packed));
+    }
+    for (int r = 0; r < n; ++r)
+    {
+        bool absent = !(src.data[r / 8] & (1 << (r % 8)));
+
+        if (v->compact && (next == kept || rows[next] != r))
+        {
+            /* Skip the wire representation without invoking type input,
+             * copying text, or allocating Datums for rejected rows. */
+            if (!absent)
+            {
+                int len = a->attlen;
+
+                if (len < 0)
+                {
+                    if (src.len - src.cursor < 4)
+                        sc_corrupt();
+                    len = read32(src.data + src.cursor);
+                    src.cursor += 4;
+                }
+                if (len < 0 || len > src.len - src.cursor)
+                    sc_corrupt();
+                src.cursor += len;
+            }
+            continue;
+        }
+        v->nulls[next] = absent;
+        if (!absent)
+        {
+            v->values[next] = read_value(a, &src);
+            ++stats->restored;
+        }
+        ++next;
+    }
+    if (src.cursor != src.len || next != kept)
+        sc_corrupt();
+    MemoryContextSwitchTo(old);
+    pfree(raw);
+    timer_stop(start, &metrics.restore_ns);
+    return v;
+}
+
+static void
+legacy_rows(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected)
+{
+    bytea *body = sc_decompress_body("SCB1", payload, MAX_BYTES);
+    int len = VARSIZE(body) - VARHDRSZ;
+    ArrayType *array;
+    Datum *rows;
+    bool *absent;
+    int n;
+
+    if (!pg_verify_mbstr(PG_UTF8, VARDATA(body), len, true))
+        sc_corrupt();
+    array = DatumGetArrayTypeP(OidInputFunctionCall(F_ARRAY_IN,
+                                pnstrdup(VARDATA(body), len), rowtype, -1));
+    if (ARR_NDIM(array) != 1 || ARR_DIMS(array)[0] != expected || expected < 1)
+        sc_corrupt();
+    deconstruct_array(array, rowtype, -1, false, TYPALIGN_DOUBLE, &rows, &absent, &n);
+    for (int r = 0; r < n; ++r)
+    {
+        HeapTupleData tuple = {0};
+
+        if (absent[r])
+            sc_corrupt();
+        tuple.t_data = DatumGetHeapTupleHeader(rows[r]);
+        tuple.t_len = HeapTupleHeaderGetDatumLength(tuple.t_data);
+        tuplestore_puttuple(rs->setResult, &tuple);
+    }
+    ++metrics.legacy;
+}
+
+static void
+read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
+             bytea *mask, bool placeholder, ArrayType *program)
+{
+    TupleDesc desc = rs->setDesc;
+    int width = desc->natts;
+    int header = PREFIX + width * ENTRY;
+    Size length;
+    bytea *directory;
+    const char *data;
+    uint32 crc;
+    int n;
+    Size offset = header, total = 0;
+    Vector **vectors;
+    RowFilter filters[SC_MAX_FILTERS];
+    bool *filtering = palloc0(width * sizeof(bool));
+    int *rows = NULL;
+    int nf, kept;
+    int count = 0;
+    instr_time start;
+    Datum *values = palloc0(sizeof(Datum) * width);
+    bool *nulls = palloc(sizeof(bool) * width);
+
+    memset(nulls, true, sizeof(bool) * width);
+    ++metrics.blocks;
+    if (placeholder)
+    {
+        ++metrics.placeholders;
+        tuplestore_putvalues(rs->setResult, desc, values, nulls);
+        return;
+    }
+    if (!supported(desc) || (mask && VARSIZE_ANY_EXHDR(mask) != width))
+        ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH),
+                        errmsg("invalid archive descriptor or projection")));
+    nf = parse_filters(program, desc, mask, filters);
+    length = toast_raw_datum_size(payload) - VARHDRSZ;
+    if (length < 4 || length > MAX_BYTES * 2)
+        sc_corrupt();
+    directory = PG_DETOAST_DATUM_SLICE(payload, 0, header);
+    data = VARDATA(directory);
+    if (memcmp(data, "SCB1", 4) == 0)
+    {
+        legacy_rows(rs, payload, rowtype, expected);
+        return;
+    }
+    if (VARSIZE(directory) != header + VARHDRSZ || memcmp(data, "SCC1", 4) != 0)
+        sc_corrupt();
+    crc = directory_crc(data, header);
+    n = read32(data + 8);
+    if (memcmp(data + 4, &crc, 4) != 0 || read32(data + 12) != width ||
+        n < 1 || n > MAX_ROWS || (expected != -1 && expected != n) ||
+        (Size) n * width > MAX_BYTES)
+        sc_corrupt();
+    metrics.headers += header;
+    if (VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(payload)))
+        ++metrics.external;
+    if (!mask)
+        ++metrics.full;
+
+    /* Validate the entire directory before fetching even one stream. */
+    for (int i = 0; i < width; ++i)
+    {
+        Form_pg_attribute a = TupleDescAttr(desc, i);
+        const char *entry = data + PREFIX + ENTRY * i;
+        uint32 raw = read32(entry + 8);
+        uint32 packed = read32(entry + 12);
+
+        if (read32(entry) != wire_type(a->atttypid) ||
+            (int32) read32(entry + 4) != a->atttypmod ||
+            raw < (n + 7) / 8 || raw > MAX_BYTES - total ||
+            packed <= HEADER_SIZE || packed > length - offset)
+            sc_corrupt();
+        total += raw;
+        offset += packed;
+    }
+    if (offset != length)
+        sc_corrupt();
+    vectors = palloc(sizeof(Vector *) * width);
+    if (nf)
+    {
+        rows = palloc(sizeof(int) * n);
+        for (int r = 0; r < n; ++r)
+            rows[r] = r;
+        for (int i = 0; i < nf; ++i)
+            filtering[filters[i].att] = true;
+        ++metrics.filtered;
+        metrics.scanned += n;
+    }
+    kept = n;
+    /* First restore predicate columns completely. Only qualifying rows
+     * need values for the other columns. Empty blocks need no more I/O. */
+    for (int pass = nf ? 0 : 1; pass < 2; ++pass)
+    {
+        offset = header;
+        for (int i = 0; i < width; ++i)
+        {
+            const char *entry = data + PREFIX + ENTRY * i;
+            int packed = read32(entry + 12);
+
+            if ((!mask || VARDATA_ANY(mask)[i]) && filtering[i] == (pass == 0))
+            {
+                ColumnStats *stats = &metrics.col[i];
+                bytea *part;
+                Vector *v;
+
+                if (!kept)
+                {
+                    ++metrics.skipped;
+                    offset += packed;
+                    continue;
+                }
+                CHECK_FOR_INTERRUPTS();
+                part = PG_DETOAST_DATUM_SLICE(payload, offset, packed);
+                if (VARSIZE(part) != packed + VARHDRSZ)
+                    sc_corrupt();
+                ++stats->requests;
+                stats->packed += packed;
+                stats->last_offset = offset;
+                stats->last_length = packed;
+                v = decode_vector(part, read32(entry + 8), rowtype, TupleDescAttr(desc, i),
+                                  i, n, stats, rows, pass == 0 ? n : kept);
+                vectors[count++] = v;
+                pfree(part);
+                if (pass == 0)
+                {
+                    ++metrics.filter_columns;
+                    start = timer_start();
+                    for (int j = 0; j < nf; ++j)
+                        if (filters[j].att == i)
+                            kept = select_rows(v, &filters[j], rows, kept);
+                    timer_stop(start, &metrics.filter_ns);
+                }
+            }
+            offset += packed;
+        }
+    }
+    if (nf)
+    {
+        metrics.selected += kept;
+        if (kept == 0)
+            ++metrics.empty;
+    }
+    start = timer_start();
+    for (int r = 0; r < kept; ++r)
+    {
+        CHECK_FOR_INTERRUPTS();
+        for (int j = 0; j < count; ++j)
+        {
+            Vector *v = vectors[j];
+            int pos = (v->compact || !rows) ? r : rows[r];
+
+            values[v->att] = v->values[pos];
+            nulls[v->att] = v->nulls[pos];
+        }
+        tuplestore_putvalues(rs->setResult, desc, values, nulls);
+    }
+    timer_stop(start, &metrics.emit_ns);
+    for (int j = 0; j < count; ++j)
+        retain(vectors[j]);
+}
+
+Datum
+sc_archive_rows(PG_FUNCTION_ARGS)
+{
+    ReturnSetInfo *rs = (ReturnSetInfo *) fcinfo->resultinfo;
+    Oid rowtype = get_element_type(get_fn_expr_argtype(fcinfo->flinfo, 1));
+    MemoryContext scratch, old;
+
+    if (PG_ARGISNULL(0) || !OidIsValid(get_typ_typrelid(rowtype)))
+        sc_corrupt();
+    InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+    if (rs->setDesc->tdtypeid != rowtype)
+        sc_corrupt();
+    scratch = AllocSetContextCreate(CurrentMemoryContext, "archive block", ALLOCSET_DEFAULT_SIZES);
+    old = MemoryContextSwitchTo(scratch);
+    read_columns(rs, PG_GETARG_DATUM(0), rowtype, PG_ARGISNULL(3) ? -1 : PG_GETARG_INT32(3),
+                 PG_ARGISNULL(7) ? NULL : PG_GETARG_BYTEA_PP(7),
+                 !PG_ARGISNULL(8) && PG_GETARG_BOOL(8),
+                 PG_NARGS() > 9 && !PG_ARGISNULL(9) ? PG_GETARG_ARRAYTYPE_P(9) : NULL);
+    MemoryContextSwitchTo(old);
+    MemoryContextDelete(scratch);
+    PG_RETURN_NULL();
+}
+
+/* Per-backend counters. Resetting the counters does not flush the cache. */
+Datum
+sc_archive_metrics(PG_FUNCTION_ARGS)
+{
+    StringInfoData json;
+    bool first = true;
+
+    initStringInfo(&json);
+    appendStringInfo(&json,
+        "{\"blocks\":" UINT64_FORMAT ",\"directory_bytes\":" UINT64_FORMAT
+        ",\"legacy\":" UINT64_FORMAT ",\"full\":" UINT64_FORMAT
+        ",\"placeholders\":" UINT64_FORMAT ",\"external\":" UINT64_FORMAT
+        ",\"filter_blocks\":" UINT64_FORMAT ",\"filter_input_rows\":" UINT64_FORMAT
+        ",\"filter_output_rows\":" UINT64_FORMAT ",\"empty_blocks\":" UINT64_FORMAT
+        ",\"skipped_columns\":" UINT64_FORMAT ",\"filter_columns\":" UINT64_FORMAT
+        ",\"hits\":" UINT64_FORMAT ",\"misses\":" UINT64_FORMAT
+        ",\"bypasses\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT
+        ",\"invalidations\":" UINT64_FORMAT ",\"reused_bytes\":" UINT64_FORMAT
+        ",\"cache_bytes\":%zu,\"entries\":%d,\"timing_ns\":{"
+        "\"size\":" UINT64_FORMAT ",\"encode\":" UINT64_FORMAT
+        ",\"compress\":" UINT64_FORMAT ",\"decompress\":" UINT64_FORMAT
+        ",\"restore\":" UINT64_FORMAT ",\"emit\":" UINT64_FORMAT
+        ",\"filter\":" UINT64_FORMAT "},\"columns\":{",
+        metrics.blocks, metrics.headers, metrics.legacy, metrics.full,
+        metrics.placeholders, metrics.external, metrics.filtered, metrics.scanned,
+        metrics.selected, metrics.empty, metrics.skipped, metrics.filter_columns,
+        metrics.hits, metrics.misses,
+        metrics.bypasses, metrics.evictions, metrics.invalidations,
+        metrics.reused, used_bytes, entries, metrics.size_ns, metrics.encode_ns,
+        metrics.compress_ns, metrics.decompress_ns, metrics.restore_ns, metrics.emit_ns, metrics.filter_ns);
+    for (int i = 0; i < lengthof(metrics.col); ++i)
+    {
+        ColumnStats *c = &metrics.col[i];
+
+        if (!c->requests)
+            continue;
+        appendStringInfo(&json,
+            "%s\"%d\":{\"requests\":" UINT64_FORMAT ",\"packed\":" UINT64_FORMAT
+            ",\"decoded\":" UINT64_FORMAT ",\"raw\":" UINT64_FORMAT
+            ",\"restored\":" UINT64_FORMAT ",\"last_offset\":%d,\"last_length\":%d}",
+            first ? "" : ",", i + 1, c->requests, c->packed, c->decoded, c->raw,
+            c->restored, c->last_offset, c->last_length);
+        first = false;
+    }
+    appendStringInfoString(&json, "}}");
+    if (PG_GETARG_BOOL(0))
+        memset(&metrics, 0, sizeof(metrics));
+    return DirectFunctionCall1(jsonb_in, CStringGetDatum(json.data));
+}
