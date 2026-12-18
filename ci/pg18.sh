@@ -50,5 +50,7 @@ runuser -u postgres -- psql -Xw -v ON_ERROR_STOP=1 -d realtime \
 # Verify the plan and results. Runner timing is diagnostic, never a release gate.
 runuser -u postgres -- psql -Xw -d realtime -v n=10000 -v rounds=2 \
     -f benchmarks/archive_stats.sql
+runuser -u postgres -- psql -Xw -d realtime -v n=10000 -v rounds=2 \
+    -f benchmarks/archive_pruning.sql
 test "$(runuser -u postgres -- psql -XwAt -d realtime \
     -c "SELECT extversion FROM pg_extension WHERE extname='sensor_compress'")" = "$EXT_VERSION"

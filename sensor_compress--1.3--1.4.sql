@@ -138,6 +138,8 @@ BEGIN
     END IF;
 
     IF need_view THEN
+        -- A lower-only cutoff can seek directly to the most recent blocks.
+        EXECUTE format('CREATE INDEX ON %s (last_time)', target.blocks);
         -- Use the dense position in the frozen type, even after DROP COLUMN.
         SELECT attnum INTO STRICT time_att FROM pg_attribute
         WHERE attrelid=(SELECT typrelid FROM pg_type WHERE oid=to_regtype(target.row_type))

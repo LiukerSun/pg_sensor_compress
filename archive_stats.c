@@ -1,4 +1,4 @@
-/* Transparent scalar aggregates on the two arms of a 1.4 archive view.
+/* Block pruning and transparent scalar aggregates on 1.4 archive views.
  *
  * Keep the rewritten view, its relation locks, permissions and snapshot.
  * Full blocks emit a single placeholder row plus partial aggregates. Other
@@ -45,6 +45,7 @@ typedef struct
     Oid rowrel;
     int time_att;
     Node *whole;
+    Node *overlap;
     Bitmapset *needed;
 } Archive;
 
@@ -58,6 +59,21 @@ simple_select(Query *q)
         !q->groupClause && !q->groupingSets && !q->havingQual &&
         !q->distinctClause && !q->sortClause && !q->cteList &&
         !q->limitOffset && !q->limitCount && !q->rowMarks;
+}
+
+/* PG18 adds a synthetic grouping RTE. It does not introduce another
+ * input relation and does not change Vars in the pre-grouping WHERE. */
+static bool
+one_source(Query *q)
+{
+    if (list_length(q->rtable) == 1)
+        return true;
+#if PG_VERSION_NUM >= 180000
+    if (list_length(q->rtable) == 2 &&
+        lsecond_node(RangeTblEntry, q->rtable)->rtekind == RTE_GROUP)
+        return true;
+#endif
+    return false;
 }
 
 /* Only the view shape emitted by configure_archive can supply block facts.
@@ -74,9 +90,10 @@ match_archive(Query *q, Archive *a)
     int i;
     ListCell *cell;
 
-    if (!q->hasAggs || !simple_select(q) || q->setOperations ||
-        list_length(q->rtable) != 1 || list_length(q->jointree->fromlist) != 1 ||
-        !IsA(linitial(q->jointree->fromlist), RangeTblRef))
+    if (q->commandType != CMD_SELECT || q->hasRowSecurity || q->setOperations ||
+        !one_source(q) || list_length(q->jointree->fromlist) != 1 ||
+        !IsA(linitial(q->jointree->fromlist), RangeTblRef) ||
+        linitial_node(RangeTblRef, q->jointree->fromlist)->rtindex != 1)
         return false;
     a->view = linitial_node(RangeTblEntry, q->rtable);
     if (a->view->rtekind != RTE_SUBQUERY || a->view->relkind != RELKIND_VIEW ||
@@ -279,6 +296,215 @@ check_aggregate(Archive *a, Aggref *agg)
     return true;
 }
 
+/* These bounds have a single value for the statement. Never transplant
+ * row Vars, volatile calls, user-defined operators or subqueries into the
+ * archive view, where names and execution multiplicity would differ. */
+static bool
+safe_bound(Node *node)
+{
+    if (IsA(node, Const))
+        return true;
+    if (IsA(node, Param))
+        return ((Param *) node)->paramkind == PARAM_EXTERN;
+    if (IsA(node, SQLValueFunction))
+    {
+        switch (((SQLValueFunction *) node)->op)
+        {
+            case SVFOP_CURRENT_DATE:
+            case SVFOP_CURRENT_TIMESTAMP: case SVFOP_CURRENT_TIMESTAMP_N:
+            case SVFOP_LOCALTIMESTAMP: case SVFOP_LOCALTIMESTAMP_N:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (IsA(node, FuncExpr))
+    {
+        FuncExpr *call = (FuncExpr *) node;
+        Oid f = call->funcid;
+
+        /* A numeric column compared with an integer literal often has a
+         * parser-inserted cast around the literal. Keep the cast intact. */
+        if ((call->funcformat == COERCE_IMPLICIT_CAST ||
+             call->funcformat == COERCE_EXPLICIT_CAST) &&
+            f < FirstNormalObjectId && list_length(call->args) == 1 &&
+            func_volatile(f) == PROVOLATILE_IMMUTABLE)
+            return safe_bound(linitial(call->args));
+        return f == F_NOW || f == F_TRANSACTION_TIMESTAMP || f == F_STATEMENT_TIMESTAMP;
+    }
+    if (IsA(node, OpExpr))
+    {
+        OpExpr *op = (OpExpr *) node;
+
+        if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
+            return false;
+        switch (get_opcode(op->opno))
+        {
+            case F_DATE_PLI: case F_DATE_MII:
+            case F_DATE_PL_INTERVAL: case F_DATE_MI_INTERVAL:
+            case F_TIMESTAMP_PL_INTERVAL: case F_TIMESTAMP_MI_INTERVAL:
+            case F_TIMESTAMPTZ_PL_INTERVAL: case F_TIMESTAMPTZ_MI_INTERVAL:
+                return safe_bound(linitial(op->args)) && safe_bound(lsecond(op->args));
+        }
+    }
+    return false;
+}
+
+static bool
+stat_column(Archive *a, Var *key)
+{
+    if (key->varno != 1 || key->varlevelsup || key->varattno < 1 ||
+        key->varattno > list_length(a->cold->targetList))
+        return false;
+    return key->varattno == a->time_att || key->vartype == INT2OID ||
+        key->vartype == INT4OID || key->vartype == INT8OID ||
+        key->vartype == NUMERICOID || key->vartype == FLOAT4OID ||
+        key->vartype == FLOAT8OID;
+}
+
+static Expr *
+endpoint(Archive *a, Var *v, enum Field f)
+{
+    if (v->varattno == a->time_att)
+        return (Expr *) copyObject(f == LOW ? a->lo : a->hi);
+    return field(a, v->varattno, f, v->vartype);
+}
+
+/* Unknown bounds must keep the block. SQL NULL for a known min/max means
+ * all values are NULL and no strict comparison can produce a matching row. */
+static Node *
+keep_unknown(Archive *a, Var *v, Node *test)
+{
+    Expr *known;
+
+    if (v->varattno == a->time_att)
+        return test;
+    known = call2(F_JSONB_EXISTS, BOOLOID, (Expr *) copyObject(a->stats),
+                  field_name(a, v->varattno));
+    return (Node *) choose((Node *) known, (Expr *) test, (Expr *) makeBoolConst(true, false));
+}
+
+static Node *
+compare_bound(Archive *a, Var *v, enum Field f, Oid op, Node *bound)
+{
+    return (Node *) make_opclause(op, BOOLOID, false, endpoint(a, v, f),
+                                  (Expr *) copyObject(bound), InvalidOid, InvalidOid);
+}
+
+/* Necessary, never sufficient. The original WHERE stays on individual
+ * rows. Prune an AND by any safe term, but an OR needs every alternative. */
+static Node *
+block_filter(Archive *a, Node *qual)
+{
+    OpExpr *op;
+    Var *v;
+    Node *bound, *test;
+    Oid oid, family;
+    int strategy;
+
+    if (!qual)
+        return NULL;
+    if (is_andclause(qual) || is_orclause(qual))
+    {
+        bool any = is_orclause(qual);
+        List *args = NIL;
+        ListCell *cell;
+
+        foreach(cell, ((BoolExpr *) qual)->args)
+        {
+            Node *sub = block_filter(a, lfirst(cell));
+
+            if (sub)
+                args = lappend(args, sub);
+            else if (any)
+                return NULL;
+        }
+        if (!args)
+            return NULL;
+        if (list_length(args) == 1)
+            return linitial(args);
+        return (Node *) (any ? make_orclause(args) : make_andclause(args));
+    }
+    if (IsA(qual, NullTest))
+    {
+        NullTest *nt = (NullTest *) qual;
+        Expr *count;
+
+        if (nt->argisrow || !IsA(nt->arg, Var))
+            return NULL;
+        v = (Var *) nt->arg;
+        if (!stat_column(a, v))
+            return NULL;
+        if (v->varattno == a->time_att)
+            return (Node *) makeBoolConst(nt->nulltesttype == IS_NOT_NULL, false);
+        count = field(a, v->varattno, NVALUES, INT4OID);
+        test = (Node *) (nt->nulltesttype == IS_NULL
+            ? call2(F_INT4LT, BOOLOID, count, (Expr *) copyObject(a->nrows))
+            : call2(F_INT4GT, BOOLOID, count, int4_const(0)));
+        return keep_unknown(a, v, test);
+    }
+    if (!IsA(qual, OpExpr))
+        return NULL;
+    op = (OpExpr *) qual;
+    oid = op->opno;
+    if (oid >= FirstNormalObjectId || list_length(op->args) != 2)
+        return NULL;
+    if (IsA(linitial(op->args), Var))
+    {
+        v = linitial(op->args);
+        bound = lsecond(op->args);
+    }
+    else if (IsA(lsecond(op->args), Var))
+    {
+        v = lsecond(op->args);
+        bound = linitial(op->args);
+        oid = get_commutator(oid);
+    }
+    else
+        return NULL;
+    if (!OidIsValid(oid) || oid >= FirstNormalObjectId ||
+        !stat_column(a, v) || !safe_bound(bound))
+        return NULL;
+    family = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
+    if (!OidIsValid(family))
+        return NULL;
+    strategy = get_op_opfamily_strategy(oid, family);
+    switch (strategy)
+    {
+        case BTLessStrategyNumber: case BTLessEqualStrategyNumber:
+            test = compare_bound(a, v, LOW, oid, bound);
+            break;
+        case BTGreaterStrategyNumber: case BTGreaterEqualStrategyNumber:
+            test = compare_bound(a, v, HIGH, oid, bound);
+            break;
+        case BTEqualStrategyNumber:
+        {
+            Oid ltype, rtype, le, ge;
+
+            op_input_types(oid, &ltype, &rtype);
+            le = get_opfamily_member(family, ltype, rtype, BTLessEqualStrategyNumber);
+            ge = get_opfamily_member(family, ltype, rtype, BTGreaterEqualStrategyNumber);
+            if (!OidIsValid(le) || !OidIsValid(ge) ||
+                le >= FirstNormalObjectId || ge >= FirstNormalObjectId)
+                return NULL;
+            test = make_and_qual(compare_bound(a, v, LOW, le, bound),
+                                 compare_bound(a, v, HIGH, ge, bound));
+            break;
+        }
+        default:
+        {
+            Oid eq = get_negator(oid);
+
+            if (!OidIsValid(eq) || get_op_opfamily_strategy(eq, family) != BTEqualStrategyNumber)
+                return NULL;
+            test = (Node *) make_orclause(list_make2(compare_bound(a, v, LOW, oid, bound),
+                                                      compare_bound(a, v, HIGH, oid, bound)));
+            break;
+        }
+    }
+    return keep_unknown(a, v, test);
+}
+
 /* A lower bound must hold at lo for complete coverage and at hi for any
  * overlap. An upper bound is the reverse. Preserve the exact SQL operator. */
 static bool
@@ -311,7 +537,7 @@ time_bounds(Archive *a, Node *qual)
     key = (Var *) linitial(op->args);
     bound = lsecond(op->args);
     if (key->varno != 1 || key->varattno != a->time_att || key->varlevelsup ||
-        !(IsA(bound, Const) || (IsA(bound, Param) && ((Param *) bound)->paramkind == PARAM_EXTERN)))
+        !safe_bound(bound))
         return false;
     family = lookup_type_cache(key->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
     if (!OidIsValid(family))
@@ -325,7 +551,7 @@ time_bounds(Archive *a, Node *qual)
     linitial(whole->args) = copyObject(lower ? a->lo : a->hi);
     linitial(overlap->args) = copyObject(lower ? a->hi : a->lo);
     a->whole = make_and_qual(a->whole, (Node *) whole);
-    a->cold->jointree->quals = make_and_qual(a->cold->jointree->quals, (Node *) overlap);
+    a->overlap = make_and_qual(a->overlap, (Node *) overlap);
     return true;
 }
 
@@ -466,15 +692,12 @@ merge_aggregate(Archive *a, Aggref *agg)
 }
 
 static bool
-rewrite_aggregates(Query *q)
+rewrite_aggregates(Query *q, Archive a)
 {
-    Archive a = {0};
     ListCell *lc;
     ArrayExpr *placeholder;
     int att = -1;
 
-    if (!match_archive(q, &a))
-        return false;
     /* Two extra slots per AVG is the upper bound. Avoid overwide plans. */
     if (list_length(a.set->targetList) + 2 * list_length(q->targetList) > MaxTupleAttributeNumber)
         return false;
@@ -489,6 +712,7 @@ rewrite_aggregates(Query *q)
     if (!time_bounds(&a, q->jointree->quals))
         return false;
 
+    a.cold->jointree->quals = a.overlap;
     /* NULL statistics (pre-upgrade blocks) and absent fields fall back to
      * decoding. COUNT(*) and time endpoints need only the original header. */
     while ((att = bms_next_member(a.needed, att)) >= 0)
@@ -525,15 +749,32 @@ rewrite_aggregates(Query *q)
 static PlannedStmt *
 archive_planner(Query *parse, const char *text, int options, ParamListInfo params)
 {
-    if (enable_archive_stats && parse->hasAggs && list_length(parse->rtable) == 1 &&
-        simple_select(parse) &&
+    if (enable_archive_stats && parse->commandType == CMD_SELECT &&
+        (parse->hasAggs || (parse->jointree && parse->jointree->quals)) &&
+        one_source(parse) &&
         linitial_node(RangeTblEntry, parse->rtable)->rtekind == RTE_SUBQUERY &&
         linitial_node(RangeTblEntry, parse->rtable)->relkind == RELKIND_VIEW)
     {
         Query *candidate = copyObject(parse);
 
-        if (rewrite_aggregates(candidate))
-            parse = candidate;
+        Archive a = {0};
+
+        if (match_archive(candidate, &a))
+        {
+            if (candidate->hasAggs && simple_select(candidate) &&
+                rewrite_aggregates(candidate, a))
+                parse = candidate;
+            else
+            {
+                Node *filter = block_filter(&a, candidate->jointree->quals);
+
+                if (filter)
+                {
+                    a.cold->jointree->quals = filter;
+                    parse = candidate;
+                }
+            }
+        }
     }
     if (previous_planner)
         return previous_planner(parse, text, options, params);
@@ -546,7 +787,7 @@ void
 _PG_init(void)
 {
     DefineCustomBoolVariable("sensor_compress.enable_archive_stats",
-                             "Use block statistics for simple archive aggregates.",
+                             "Use block statistics for archive pruning and simple aggregates.",
                              NULL, &enable_archive_stats, true, PGC_USERSET,
                              0, NULL, NULL, NULL);
     previous_planner = planner_hook;

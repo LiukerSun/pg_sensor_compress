@@ -135,11 +135,18 @@ def run(report, plain, archive):
             q[mode] = times
         plan = psql(archive, configs["on"][1] + "\nEXPLAIN (VERBOSE,COSTS OFF) " + archived)
         q["stats_plan"] = b"__sc_partial_" in plan
+        q["block_filter"] = any(
+            (b"Filter:" in line or b"Index Cond:" in line) and
+            any(name in line for name in (b"b.first_time", b"b.last_time", b"b.column_stats"))
+            for line in plan.splitlines()
+        )
         q["stable"] = all(len(set(seq)) == 1 for seq in hashes.values())
         q["off_on_equal"] = hashes["off"] == hashes["on"]
         q["plain_on_equal"] = hashes["plain"] == hashes["on"]
         report["queries"].append(q)
         print(i, q["stats_plan"], q["off_on_equal"], q["on"], flush=True)
+        if q["block_filter"] and not q["off_on_equal"]:
+            raise ValueError(f"Pruning changed query output at Q{i}")
         if q["stats_plan"] and not (q["stable"] and q["off_on_equal"] and q["plain_on_equal"]):
             raise ValueError(f"Aggregate result mismatch at Q{i}")
     if [q["id"] for q in report["queries"] if q["stats_plan"]] != [1, 3, 4, 7]:
