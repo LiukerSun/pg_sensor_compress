@@ -17,6 +17,36 @@ python3 "$src/benchmarks/clickbench/sample.py"
 
 脚本创建两个随机命名的库，用普通 PG 和同一份归档的两种设置各跑 43 × 3 次。结果保存在工作目录的 `sample.json`。退出时仅删除此次成功创建的库。中断进程可能留下测试库。检查 `stable`、`off_on_equal`、`plain_on_equal` 、`stats_plan` 和 `block_filter`。有差异时核对完整分组、并列项和行内容。脚本只在摘要不符、执行失败、优化命中范围异常或优化查询结果不同等情况下中止，命中预筛选时也会核对开关前后的输出。普通回退查询的排序差异需要单独核查。
 
+## 核对升级影响
+
+默认模式在同一个 1.4 归档上切换优化。另一个问题是从已发布版本升级到当前代码后，实际查询耗时变化多大。使用 `--compare` 在第三个临时库加载单独编译的基线模块。三组分别为普通 PG、旧版归档和默认开启统计的 1.4 归档。数据前缀、查询、轮换顺序和完整性检查沿用上面的流程。
+
+以下命令用于 PostgreSQL 18 独立测试实例，源码历史中须能读取已发布提交。基线目录只在此次建库时使用，无需替换服务器已安装的模块。使用本机受信任且 PostgreSQL 服务账户能读取的目录。编译参数应与被测的 1.4 一致。这里按本次开发构建使用 `-g -Og`。
+
+```bash
+set -euo pipefail
+base="$work/baseline"
+mkdir -p "$base/extension"
+git -C "$src" archive d109c424338838343b647691aedf3364f553d930 \
+  Makefile '*.c' '*.h' sensor_compress.control 'sensor_compress--*.sql' |
+  tar -xf - -C "$base/extension"
+make -C "$base/extension" PG_CONFIG=pg_config with_llvm=no PG_CFLAGS="-g -Og" -j3
+python3 - "$base" <<'PY'
+from pathlib import Path
+import sys
+directory = Path(sys.argv[1]).resolve() / "extension"
+control = directory / "sensor_compress.control"
+control.write_text(control.read_text().replace("$libdir/sensor_compress",
+                   (directory / "sensor_compress").as_posix()))
+PY
+cd "$work"
+python3 "$src/benchmarks/clickbench/sample.py" --compare "$base"
+```
+
+脚本在单独连接设置 `extension_control_path`，核对扩展版本及 C 函数的模块路径。输出 `comparison.json`，其中 `plain`、`previous`、`on` 为三个组的计时，`previous_on_equal` 记录两个版本输出是否逐次一致。每个查询取三轮的中位数，最后对 43 个中位数求和。
+
+计时结束后额外运行三条诊断 SQL，检查仅解压字节、继续还原复合行数组、继续逐行计数的累计耗时。各自预热一次并轮换执行九次，明细在 `decoder_ms`。这些探针与 43 条查询分开统计。
+
 ## 专项测试
 
 用两个新建的测试库分别执行下列脚本。第一个库需要启用 1.4，第二个库应尚未启用扩展。各脚本在结束时回滚。完整操作的计时边界和数据分布见实测报告。

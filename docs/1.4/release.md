@@ -15,7 +15,7 @@
 - 安装版本来自 `sensor_compress.control`。发布标签为 `v<扩展版本>.<工作流运行序号>`，例如 `v1.4.42`。PR 和手动检查也会消耗序号，失败会留空号。重新执行同一次运行沿用原序号。
 - 包版本示例为 `1.4.42`。SQL 扩展版本仍是 `1.4`，不需要每次构建都执行 SQL 升级。
 - 每次发布都提供 Debian 13 amd64 的 PostgreSQL 18 安装包、对应提交的 PGXS 源码压缩包和 `SHA256SUMS`。校验任务使用实际生成的安装包跑测试。发布任务下载同一份产物，校验通过后上传，再从 GitHub 下载核对。
-- 单次构建的 Actions 产物保留 14 天。正式版通过 [GitHub Releases](https://github.com/LiukerSun/pg_sensor_compress/releases) 保存。历史性能试验附件只随首个 1.3 正式版提供，不随每次自动发布更新。
+- 单次构建的 Actions 产物保留 14 天。正式版通过 [GitHub Releases](https://github.com/LiukerSun/pg_sensor_compress/releases) 保存。
 
 ## 下载和安装
 
