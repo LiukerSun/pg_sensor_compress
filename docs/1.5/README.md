@@ -1,6 +1,6 @@
 # 1.5 普通表归档
 
-[实测与原始样本](benchmarks/README.md) · [设计和验收](https://github.com/LiukerSun/pg_sensor_compress/issues/4) · [1.4 使用指南](../1.4/AI_GUIDE.md)
+[候选验证与原始数据](benchmarks/candidate/README.md) · [宽表与传感器实测](benchmarks/README.md) · [设计和验收](https://github.com/LiukerSun/pg_sensor_compress/issues/4) · [1.4 使用指南](../1.4/AI_GUIDE.md)
 
 普通表照常 `INSERT`。只有调度器调用 `compress_expired` 时才删除到期明细、写入压缩块并做无损校验。热行和压缩历史通过原来的 `events_all` 视图一起查询。表仍需满足[普通表归档限制](../../README.md#使用限制)。
 

@@ -1,5 +1,7 @@
 # 1.5 归档查询实测
 
+另见[候选版分级规模、同表持续归档与多连接内存测试](candidate/README.md)。其中的后台组在同一张表上并发写入、查询和归档。下文的早期传感器混合组向独立表写入，两个负载应分开解读。
+
 本地开发样本，2026-12-18 至 19，Windows x86-64、Ryzen 7 9700X、PostgreSQL 18.7、MSYS2 UCRT64、Zstandard 9 级。[产品目标](https://github.com/LiukerSun/pg_sensor_compress/issues/4)仍需在生产规模和目标硬件上验证。没有提交公开排名。
 
 ## 结论
