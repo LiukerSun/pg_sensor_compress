@@ -4,16 +4,16 @@
 
 ## 安装
 
-当前版本 **1.3**，已在 PostgreSQL **18.7** 上验证。下面两种安装方式任选一种，在仓库根目录执行。
+本分支版本 **1.4**，已在 PostgreSQL **18.7** 上验证。下面两种安装方式任选一种，在仓库根目录执行。
 
 ### Docker 试用
 
 需要 Docker 和 OpenSSL。下列命令创建一个临时数据库，使用随机密码，不开放网络端口。
 
 ```sh
-docker build -t sensor-compress:1.3 .
+docker build -t sensor-compress:1.4 .
 docker run -d --rm --name sc-demo --network none \
-  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" sensor-compress:1.3
+  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" sensor-compress:1.4
 ```
 
 等容器初始化完成后连接。可用 `docker logs sc-demo` 查看启动进度。
@@ -43,10 +43,10 @@ sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```sql
 CREATE EXTENSION IF NOT EXISTS sensor_compress;
 SELECT extversion FROM pg_extension WHERE extname = 'sensor_compress';
--- 新安装应返回 1.3
+-- 新安装应返回 1.4
 ```
 
-已有 1.0、1.1 或 1.2 的库先备份，安装新版文件并重新连接使用旧版扩展的会话，再运行 `ALTER EXTENSION sensor_compress UPDATE TO '1.3';`。旧时序块仍可读取。业务角色需有该模式的 `USAGE` 和所用表、序列的相应权限。
+已有 1.0 至 1.3 的库先备份，安装新版文件并重新连接使用旧版扩展的会话，再运行 `ALTER EXTENSION sensor_compress UPDATE TO '1.4';`。旧时序块仍可读取。已有普通表绑定按[1.4 统计指南](archive-stats.md)更新。业务角色需有该模式的 `USAGE` 和所用表、序列的相应权限。
 
 > MQTT 表属于扩展。删除扩展会一并删除这些表。迁移前请备份，并在目标服务器安装兼容版本的解码器。
 
@@ -214,4 +214,4 @@ ROLLBACK;
 
 SCZ2 在 SCT2 外再加一层 Zstd，读取时先解开外层。局部解码能减少数值计算，仍需取得并校验整个块。可用 `block_info` 的 `segments_read` 和 `values_decoded` 检查实际工作量。
 
-相关实现见 [时序与字节编解码](../sensor_compress.c)、[分段预测与局部解码](../indexed.c)、[MQTT 字段提取](../mqtt.c) 和 [普通表归档](../sensor_compress--1.2--1.3.sql)。在独立的测试集群安装扩展文件后，可用 `make with_llvm=no installcheck` 运行[四组回归测试](../sql/)。
+相关实现见 [时序与字节编解码](../sensor_compress.c)、[分段预测与局部解码](../indexed.c)、[MQTT 字段提取](../mqtt.c) 、[普通表归档](../sensor_compress--1.2--1.3.sql)和[块统计](../sensor_compress--1.3--1.4.sql)。在独立的测试集群安装扩展文件后，可用 `make with_llvm=no installcheck` 运行[五组回归测试](../sql/)。

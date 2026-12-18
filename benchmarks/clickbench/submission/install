@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+: "${SC_SOURCE_DIR:?Set SC_SOURCE_DIR to the approved private git checkout of sensor_compress 1.4}"
+export PGVERSION=18
+# Run only on a fresh, dedicated VM with no existing PostgreSQL clusters.
+src=$(mktemp -d)
+git -C "$SC_SOURCE_DIR" archive HEAD -- Makefile '*.c' '*.h' '*.control' 'sensor_compress--*.sql' |
+    tar -C "$src" -xf -
+git -C "$SC_SOURCE_DIR" rev-parse HEAD
+grep -Eq "^default_version *= *'1[.]4'" "$src/sensor_compress.control"
+../postgresql/install
+sudo apt-get install -y build-essential postgresql-server-dev-18 libzstd-dev
+make -C "$src" -j2 PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no
+sudo make -C "$src" PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config with_llvm=no install

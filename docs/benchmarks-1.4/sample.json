@@ -1,0 +1,983 @@
+{
+  "utc_start": "2026-12-18T13:46:36.643855+00:00",
+  "revision": "c61045f5e18de818d61dc8a867ac223132a6083e",
+  "os": "Windows-10-10.0.19045-SP0",
+  "rows": 100000,
+  "input_sha256": "c9ab927242fa79e6599ed86aa884c0ae8b71b7edc91b338b942b77f46e05ad74",
+  "unit": "ms",
+  "queries": [
+    {
+      "id": 1,
+      "plain": [
+        11.938,
+        11.383,
+        11.7
+      ],
+      "off": [
+        805.72,
+        656.298,
+        648.449
+      ],
+      "on": [
+        1.948,
+        1.988,
+        1.912
+      ],
+      "stats_plan": true,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 2,
+      "off": [
+        650.179,
+        641.766,
+        659.536
+      ],
+      "on": [
+        667.675,
+        664.768,
+        673.661
+      ],
+      "plain": [
+        15.634,
+        14.396,
+        14.553
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 3,
+      "on": [
+        3.355,
+        3.207,
+        3.362
+      ],
+      "plain": [
+        17.752,
+        16.43,
+        15.973
+      ],
+      "off": [
+        669.259,
+        678.834,
+        674.614
+      ],
+      "stats_plan": true,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 4,
+      "plain": [
+        13.537,
+        14.435,
+        14.004
+      ],
+      "off": [
+        669.118,
+        668.587,
+        667.619
+      ],
+      "on": [
+        4.392,
+        3.323,
+        4.386
+      ],
+      "stats_plan": true,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 5,
+      "off": [
+        679.042,
+        664.895,
+        667.245
+      ],
+      "on": [
+        668.552,
+        690.126,
+        676.949
+      ],
+      "plain": [
+        18.703,
+        17.328,
+        18.14
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 6,
+      "on": [
+        1132.778,
+        673.14,
+        677.028
+      ],
+      "plain": [
+        23.923,
+        24.365,
+        25.431
+      ],
+      "off": [
+        671.864,
+        681,
+        708.553
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 7,
+      "plain": [
+        16.381,
+        15.494,
+        15.219
+      ],
+      "off": [
+        688.112,
+        668.569,
+        674.739
+      ],
+      "on": [
+        2.341,
+        2.509,
+        2.394
+      ],
+      "stats_plan": true,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 8,
+      "off": [
+        674.15,
+        667.905,
+        673.327
+      ],
+      "on": [
+        675.006,
+        656.234,
+        674.58
+      ],
+      "plain": [
+        18.828,
+        18.776,
+        19.325
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 9,
+      "on": [
+        691.298,
+        724.695,
+        695.868
+      ],
+      "plain": [
+        33.025,
+        33.144,
+        33.471
+      ],
+      "off": [
+        701.354,
+        848.009,
+        701.141
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 10,
+      "plain": [
+        41.117,
+        40.458,
+        41.009
+      ],
+      "off": [
+        728.258,
+        750.564,
+        707.106
+      ],
+      "on": [
+        720.842,
+        729.49,
+        701.331
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 11,
+      "off": [
+        683.574,
+        662.819,
+        724.257
+      ],
+      "on": [
+        677.084,
+        656.485,
+        689.539
+      ],
+      "plain": [
+        21.616,
+        21.819,
+        22.069
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 12,
+      "on": [
+        666.222,
+        655.636,
+        669.096
+      ],
+      "plain": [
+        22.726,
+        22.085,
+        22.748
+      ],
+      "off": [
+        673.922,
+        665.09,
+        675.527
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 13,
+      "plain": [
+        24.736,
+        25.01,
+        26.864
+      ],
+      "off": [
+        990.086,
+        739.582,
+        663.684
+      ],
+      "on": [
+        666.898,
+        687.845,
+        669.351
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 14,
+      "off": [
+        661.438,
+        656.63,
+        665.504
+      ],
+      "on": [
+        676.03,
+        669.542,
+        668.397
+      ],
+      "plain": [
+        27.973,
+        29.149,
+        29.328
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 15,
+      "on": [
+        725.931,
+        685.899,
+        654.24
+      ],
+      "plain": [
+        26.695,
+        27.64,
+        27.393
+      ],
+      "off": [
+        659.667,
+        651.01,
+        677.393
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 16,
+      "plain": [
+        22.877,
+        22.489,
+        22.627
+      ],
+      "off": [
+        675.407,
+        674.575,
+        828.056
+      ],
+      "on": [
+        671.298,
+        696.139,
+        665.926
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 17,
+      "off": [
+        676.013,
+        670.171,
+        691.573
+      ],
+      "on": [
+        675.319,
+        671.744,
+        682.909
+      ],
+      "plain": [
+        34.011,
+        32.797,
+        32.804
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 18,
+      "on": [
+        679.703,
+        683.265,
+        663.663
+      ],
+      "plain": [
+        32.165,
+        32.209,
+        33.368
+      ],
+      "off": [
+        661.438,
+        683.246,
+        661.728
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 19,
+      "plain": [
+        48.221,
+        46.531,
+        46.412
+      ],
+      "off": [
+        678.119,
+        690.513,
+        697.519
+      ],
+      "on": [
+        678.774,
+        702.888,
+        1143.818
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 20,
+      "off": [
+        663.318,
+        680.052,
+        673.647
+      ],
+      "on": [
+        671.993,
+        667.669,
+        669.294
+      ],
+      "plain": [
+        23.447,
+        22.346,
+        22.813
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 21,
+      "on": [
+        681.424,
+        663.825,
+        675.198
+      ],
+      "plain": [
+        27.992,
+        27.833,
+        27.783
+      ],
+      "off": [
+        704.878,
+        666.028,
+        655.855
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 22,
+      "plain": [
+        36.02,
+        33.749,
+        34.11
+      ],
+      "off": [
+        673.408,
+        662.215,
+        671.238
+      ],
+      "on": [
+        701.98,
+        673.466,
+        677.607
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 23,
+      "off": [
+        786.605,
+        695.411,
+        693.257
+      ],
+      "on": [
+        693.46,
+        672.645,
+        667.763
+      ],
+      "plain": [
+        30.082,
+        28.423,
+        27.797
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 24,
+      "on": [
+        656.418,
+        649.42,
+        640.592
+      ],
+      "plain": [
+        29.634,
+        33.349,
+        32.338
+      ],
+      "off": [
+        667.057,
+        669.515,
+        669.536
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 25,
+      "plain": [
+        33.158,
+        34.095,
+        33.117
+      ],
+      "off": [
+        661.46,
+        663.999,
+        680.133
+      ],
+      "on": [
+        688.654,
+        784.289,
+        694.671
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 26,
+      "off": [
+        679.504,
+        665.311,
+        675.793
+      ],
+      "on": [
+        1084.633,
+        750.112,
+        742.16
+      ],
+      "plain": [
+        33.679,
+        32.124,
+        32.522
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 27,
+      "on": [
+        683.145,
+        686.675,
+        669.485
+      ],
+      "plain": [
+        33.215,
+        33.747,
+        38.039
+      ],
+      "off": [
+        680.929,
+        656.558,
+        659.695
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 28,
+      "plain": [
+        25.173,
+        24.887,
+        26.001
+      ],
+      "off": [
+        692.474,
+        719.373,
+        715.127
+      ],
+      "on": [
+        713.144,
+        701.711,
+        691.182
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 29,
+      "off": [
+        971.04,
+        956.949,
+        948.447
+      ],
+      "on": [
+        1072.731,
+        937.771,
+        952.201
+      ],
+      "plain": [
+        293.339,
+        286.891,
+        284.504
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 30,
+      "on": [
+        756.731,
+        781.125,
+        718.951
+      ],
+      "plain": [
+        42.115,
+        44.939,
+        41.772
+      ],
+      "off": [
+        714.211,
+        717.915,
+        749.279
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 31,
+      "plain": [
+        39.265,
+        38.734,
+        39.365
+      ],
+      "off": [
+        706.135,
+        729.938,
+        708.045
+      ],
+      "on": [
+        672.501,
+        699.814,
+        703.161
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": false
+    },
+    {
+      "id": 32,
+      "off": [
+        688.843,
+        683.552,
+        671.988
+      ],
+      "on": [
+        1177.911,
+        673.441,
+        696.405
+      ],
+      "plain": [
+        41.775,
+        42.137,
+        42.174
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 33,
+      "on": [
+        727.004,
+        734.856,
+        719.843
+      ],
+      "plain": [
+        94.587,
+        95.027,
+        92.494
+      ],
+      "off": [
+        722.434,
+        730.95,
+        735.3
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 34,
+      "plain": [
+        44.573,
+        44.107,
+        44.154
+      ],
+      "off": [
+        719.705,
+        699.808,
+        685.419
+      ],
+      "on": [
+        702.123,
+        700.253,
+        682.596
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 35,
+      "off": [
+        681.258,
+        697.134,
+        677.546
+      ],
+      "on": [
+        762.846,
+        693.898,
+        683.617
+      ],
+      "plain": [
+        44.145,
+        43.634,
+        44.604
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 36,
+      "on": [
+        715.095,
+        673.611,
+        674.864
+      ],
+      "plain": [
+        39.805,
+        40.458,
+        40.131
+      ],
+      "off": [
+        701.674,
+        690.448,
+        672.209
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 37,
+      "plain": [
+        24.945,
+        24.756,
+        25.063
+      ],
+      "off": [
+        668.432,
+        665.353,
+        676.911
+      ],
+      "on": [
+        660.654,
+        657.587,
+        653.183
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 38,
+      "off": [
+        667.308,
+        657.674,
+        664.951
+      ],
+      "on": [
+        681.182,
+        683.074,
+        677.149
+      ],
+      "plain": [
+        25.898,
+        26.127,
+        26.408
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 39,
+      "on": [
+        1114.475,
+        660.225,
+        650.852
+      ],
+      "plain": [
+        25.185,
+        26.488,
+        28.056
+      ],
+      "off": [
+        675.119,
+        682.735,
+        659.005
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 40,
+      "plain": [
+        22.622,
+        23.634,
+        23.206
+      ],
+      "off": [
+        662.731,
+        683.818,
+        675.997
+      ],
+      "on": [
+        689.227,
+        713.471,
+        688.447
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 41,
+      "off": [
+        679.76,
+        686.264,
+        669.274
+      ],
+      "on": [
+        716.692,
+        672.843,
+        688.823
+      ],
+      "plain": [
+        29.282,
+        31.17,
+        29.989
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 42,
+      "on": [
+        754.365,
+        785.345,
+        752.652
+      ],
+      "plain": [
+        28.78,
+        29.818,
+        30.998
+      ],
+      "off": [
+        702.177,
+        695.837,
+        713.49
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    },
+    {
+      "id": 43,
+      "plain": [
+        26.716,
+        27.37,
+        28.759
+      ],
+      "off": [
+        699.052,
+        681.027,
+        677.616
+      ],
+      "on": [
+        682.182,
+        663.948,
+        658.388
+      ],
+      "stats_plan": false,
+      "stable": true,
+      "off_on_equal": true,
+      "plain_on_equal": true
+    }
+  ],
+  "postgres": "\"PostgreSQL 18.7 on x86_64-windows, compiled by gcc-16.2.0, 64-bit\"",
+  "settings": {
+    "block_size": "8192",
+    "jit": "on",
+    "max_parallel_workers_per_gather": "2",
+    "server_encoding": "UTF8",
+    "session_preload_libraries": "",
+    "shared_buffers": "16384",
+    "shared_preload_libraries": "",
+    "work_mem": "4096"
+  },
+  "plain": {
+    "load_ms": 6741.421,
+    "heap_table_bytes": 82755584
+  },
+  "dates": "2013-07-15,2013-07-15",
+  "archive": {
+    "load_ms": 5966.767,
+    "archive_ms": 10118.893,
+    "archive_with_setup_and_vacuum_ms": 10159.81,
+    "blocks": 23,
+    "metadata_bytes": 46721,
+    "block_table_bytes": 8642560,
+    "heap_table_bytes": 8192
+  },
+  "row_digest": "bbf16e08e291d0a57d83493d7875da999ecb310a854c7ef57f1135e604b83db4",
+  "utc_end": "2026-12-18T13:50:10.493699+00:00"
+}

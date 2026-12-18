@@ -2,7 +2,7 @@
 
 PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的日志和事件表。应用照常用 `INSERT` 写入，近期明细和压缩后的历史数据都留在同一个数据库。
 
-[快速开始](#快速开始) · [AI 安装与配置手册](docs/AI_GUIDE.md) · [使用指南](docs/guide.md) · [正式版下载与安装](docs/release.md) · [测试流程](docs/testing.md) · [三库测试报告](docs/benchmarks-1.3/README.md)
+[快速开始](#快速开始) · [AI 安装与配置手册](docs/AI_GUIDE.md) · [使用指南](docs/guide.md) · [正式版下载与安装](docs/release.md) · [测试流程](docs/testing.md) · [1.4 聚合实测](docs/benchmarks-1.4/README.md) · [三库测试报告](docs/benchmarks-1.3/README.md)
 
 ## 工作原理
 
@@ -13,8 +13,10 @@ PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的
 | 对象 | 用途 |
 | --- | --- |
 | `events` | 原表，继续写入并查询尚未归档的行 |
-| `events_sc_blocks` | 存放压缩块、时间范围和行数 |
+| `events_sc_blocks` | 存放压缩块、时间范围、行数和数值列统计 |
 | `events_all` | 只读视图，查询原表和全部历史行 |
+
+1.4 为数值列自动生成块统计。加载模块后，已有 `events_all` 上的简单 `COUNT`、`MIN`、`MAX`、`AVG` 查询可跳过整块解压。旧归档需重新绑定并按批回填。见[启用与验证](docs/archive-stats.md)。
 
 ## 快速开始
 
@@ -27,7 +29,7 @@ make PG_CONFIG="$PG_CONFIG" with_llvm=no
 sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```
 
-连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[升级到 1.3](docs/guide.md#在目标数据库启用)。
+连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[升级到 1.4](docs/guide.md#在目标数据库启用)。
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS sensor_compress;

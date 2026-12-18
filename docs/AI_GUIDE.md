@@ -1,4 +1,6 @@
-# sensor_compress 1.3 安装、配置与启用手册
+# sensor_compress 1.4 安装、配置与启用手册
+
+本分支为 1.4 开发版。正式部署请核对发布包中的版本和对应手册。已有 1.3 归档需按[统计启用与回填](archive-stats.md)更新绑定。应用使用 `*_all` 查询时，预加载模块才能保证第一条聚合就有机会优化。
 
 本手册供 AI 助手和数据库管理员使用，适用于 PostgreSQL 普通关系表。已验证的环境为 PostgreSQL 18.7。业务照常向原表执行 `INSERT`，按指定时间列把过期的完整行压缩到同库同模式的归档表。读取完整历史时改查只读视图。
 
@@ -6,8 +8,8 @@
 
 | 需要完成的目标 | 操作 | 验收证据 |
 | --- | --- | --- |
-| 安装服务器文件 | [第 2 步](#2-安装服务器文件) | `pg_available_extension_versions` 包含 1.3 |
-| 在一个数据库启用 | [第 3 步](#3-启用或升级扩展) | `pg_extension.extversion` 为 1.3，两个入口都存在 |
+| 安装服务器文件 | [第 2 步](#2-安装服务器文件) | `pg_available_extension_versions` 包含 1.4 |
+| 在一个数据库启用 | [第 3 步](#3-启用或升级扩展) | `pg_extension.extversion` 为 1.4，两个入口都存在 |
 | 验证能压缩和还原 | [第 4 步](#4-用临时表验收) | 归档 2 行，原表剩 2 行，统一视图仍有 4 行 |
 | 为一张表配置策略 | [第 5 步](#5-检查目标表)和[第 6 步](#6-绑定时间列) | `*_sc_config` 中的列名、单位、时区、天数和跨度符合要求 |
 | 执行一次归档 | [第 7 步](#7-执行一批归档) | 记录本批返回值、提交结果与归档块信息 |
@@ -18,7 +20,7 @@
 把本手册和填好的任务单一起交给 AI。下列值仅为示例，按实际目标替换。操作范围可多选，没有授权执行的部分只输出方案。不要把密码、令牌或连接串中的密钥放进任务单、命令历史或报告。
 
 ```text
-请按 sensor_compress 1.3 手册操作，先只读检查，再按授权范围执行。
+请按 sensor_compress 1.4 手册操作，先只读检查，再按授权范围执行。
 目标环境 = 测试 / 生产
 操作范围 = 只检查 / 安装并启用 / 绑定策略 / 归档一批 / 开启定时任务
 连接 = 已配置的服务名，或主机、端口、数据库名和角色名
@@ -63,7 +65,7 @@ SELECT extversion FROM pg_extension WHERE extname = 'sensor_compress';
 ```
 
 - 核对库名和实例。通过本地 Unix 套接字连接时 IP 和端口可以为空。备库或只读会话仅做检查。
-- 服务器能看到 1.3 且当前库已启用 1.3 时，跳到第 3 步的接口检查。服务器能看到 1.3 但当前库尚未启用时，跳到第 3 步选择安装或升级。
+- 服务器能看到 1.4 且当前库已启用 1.4 时，跳到第 3 步的接口检查。服务器能看到 1.4 但当前库尚未启用时，跳到第 3 步选择安装或升级。
 - 需要升级或首次移动业务数据时，先确认可恢复的备份。[备份命令](https://www.postgresql.org/docs/18/app-pgdump.html)使用已有的 [libpq 服务配置](https://www.postgresql.org/docs/18/libpq-pgservice.html)，将 `app_admin` 替换为目标服务名，在有权限且空间足够的安全目录执行。
 
 ```sh
@@ -78,20 +80,20 @@ PGSERVICE=app_admin pg_dump -w -Fc -f "$backup" && pg_restore --list "$backup"
 
 选择符合环境的一条路径。若只能连接托管数据库，先确认服务商允许安装自定义 C 扩展。在客户端安装文件不会改变远程服务器。
 
-### 获取 1.3 源码
+### 获取 1.4 源码
 
-准备好 Git 后，用下列命令在新目录中检出含有 1.3 的分支。已有仓库可直接核对版本和提交，保留未提交的工作。用于正式部署时，记录经过审核的提交号。
+准备好 Git 后，用下列命令在新目录中检出含有 1.4 的分支。已有仓库可直接核对版本和提交，保留未提交的工作。用于正式部署时，记录经过审核的提交号。
 
 ```sh
-git clone --branch main --single-branch \
+git clone --branch feat/archive-stats-1.4 --single-branch \
   https://github.com/LiukerSun/pg_sensor_compress.git
 cd pg_sensor_compress
 git rev-parse HEAD
 grep '^default_version' sensor_compress.control
-ls sensor_compress--1.2--1.3.sql
+ls sensor_compress--1.3--1.4.sql
 ```
 
-确认 `default_version = '1.3'` 并且升级脚本存在。仓库名是 `pg_sensor_compress`，扩展名、安装文件前缀和 SQL 模式名都是 `sensor_compress`。
+确认 `default_version = '1.4'` 并且升级脚本存在。仓库名是 `pg_sensor_compress`，扩展名、安装文件前缀和 SQL 模式名都是 `sensor_compress`。
 
 ### A. Debian 系服务器编译安装
 
@@ -122,9 +124,9 @@ sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 需要 Docker 和 OpenSSL。在含有 `Dockerfile` 的完整仓库根目录执行。容器使用独立数据目录，不对外开放端口。以下命令仅适合临时试用。
 
 ```sh
-docker build -t sensor-compress:1.3 .
+docker build -t sensor-compress:1.4 .
 POSTGRES_PASSWORD="$(openssl rand -hex 24)" docker run -d --rm \
-  --name sc-demo --network none -e POSTGRES_PASSWORD sensor-compress:1.3
+  --name sc-demo --network none -e POSTGRES_PASSWORD sensor-compress:1.4
 docker exec sc-demo pg_isready -h 127.0.0.1 -U postgres -d postgres
 ```
 
@@ -138,7 +140,7 @@ docker exec -it sc-demo psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres
 
 ### C. 已配置的 Windows 开发环境
 
-仅在已有配套 `dev.cmd` 的开发目录使用。该启动器随本地开发环境提供，普通 Git 克隆不包含它。先用 `status` 核对本地实例。服务停止时，用 `start` 启动它。如果已是 1.3，直接进入 `psql` 即可。
+仅在已有配套 `dev.cmd` 的开发目录使用。该启动器随本地开发环境提供，普通 Git 克隆不包含它。先用 `status` 核对本地实例。服务停止时，用 `start` 启动它。如果已是 1.4，直接进入 `psql` 即可。
 
 ```powershell
 .\dev.cmd status
@@ -146,34 +148,34 @@ docker exec -it sc-demo psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres
 .\dev.cmd psql
 ```
 
-仅需重建时运行 `.\dev.cmd install`。`.\dev.cmd test` 在独立测试库运行四组回归测试。两者都会安装扩展文件。若 Windows 锁住 DLL，关闭已加载它的开发会话后重试。`dev.cmd` 指向配套开发库，请勿用它代替正式实例的连接配置。
+仅需重建时运行 `.\dev.cmd install`。`.\dev.cmd test` 在独立测试库运行五组回归测试。两者都会安装扩展文件。若 Windows 锁住 DLL，关闭已加载它的开发会话后重试。`dev.cmd` 指向配套开发库，请勿用它代替正式实例的连接配置。
 
 ## 3. 启用或升级扩展
 
 [CREATE EXTENSION](https://www.postgresql.org/docs/18/sql-createextension.html) 只作用于当前数据库。使用有安装权限的数据库管理员账号，通常需要超级用户。先根据第 1 步的结果选择分支，不要逐个执行仓库中的版本 SQL 文件。
 
-**当前库没有扩展**，且版本清单有 1.3 时，执行一次。
+**当前库没有扩展**，且版本清单有 1.4 时，执行一次。
 
 ```sql
-CREATE EXTENSION IF NOT EXISTS sensor_compress VERSION '1.3';
+CREATE EXTENSION IF NOT EXISTS sensor_compress VERSION '1.4';
 ```
 
-**当前库已有 1.0、1.1 或 1.2**，先确认备份和升级路径。跨版本更新时，重新连接已加载旧库文件的会话。
+**当前库已有 1.0 至 1.3**，先确认备份和升级路径。跨版本更新时，重新连接已加载旧库文件的会话。
 
 ```sql
 SELECT source, target, path
 FROM pg_extension_update_paths('sensor_compress')
 WHERE source = (SELECT extversion FROM pg_extension WHERE extname = 'sensor_compress')
-  AND target = '1.3';
+  AND target = '1.4';
 ```
 
-返回非空路径且本次包含升级时，执行 [ALTER EXTENSION](https://www.postgresql.org/docs/18/sql-alterextension.html)。已是 1.3 时跳过。发现更高版本时不要降级。
+返回非空路径且本次包含升级时，执行 [ALTER EXTENSION](https://www.postgresql.org/docs/18/sql-alterextension.html)。已是 1.4 时跳过。发现更高版本时不要降级。
 
 ```sql
-ALTER EXTENSION sensor_compress UPDATE TO '1.3';
+ALTER EXTENSION sensor_compress UPDATE TO '1.4';
 ```
 
-**最后检查两个接口是否存在。** 预期返回一行，版本为 `1.3`，两项检查均为 `true`。只执行 `CREATE EXTENSION IF NOT EXISTS` 不会升级旧版本。
+**最后检查两个接口是否存在。** 预期返回一行，版本为 `1.4`，两项检查均为 `true`。只执行 `CREATE EXTENSION IF NOT EXISTS` 不会升级旧版本。
 
 ```sql
 SELECT extversion,
@@ -184,9 +186,11 @@ SELECT extversion,
 FROM pg_extension WHERE extname = 'sensor_compress';
 ```
 
+如需透明加速聚合，按[新连接启用](archive-stats.md#新连接启用)配置会话预加载并验证执行计划。升级 SQL 扩展不会自动改写已有业务视图。
+
 ## 4. 用临时表验收
 
-在已启用 1.3 的测试库中一次运行整段。只访问新建的临时表，结束时回滚。四条记录的写入时间相同，是否过期完全由 `recorded_at` 决定。
+在已启用 1.4 的测试库中一次运行整段。只访问新建的临时表，结束时回滚。四条记录的写入时间相同，是否过期完全由 `recorded_at` 决定。
 
 ```sql
 BEGIN;
@@ -288,7 +292,7 @@ SELECT to_regclass(format('%I.%I', :'sc_schema', :'sc_config')) AS config_view,
 | 返回值 | 下一步 |
 | --- | --- |
 | 四项全空 | 可以首次配置 |
-| 四项齐全 | 先读第 6 步的配置视图，核对原表、时间列和单位。配置一致可跳过绑定 |
+| 四项齐全 | 先读第 6 步的配置视图，核对原表、时间列和单位。配置一致且已启用块统计时可跳过绑定 |
 | 部分存在，或对象用途不明 | 先查同名冲突、重命名或恢复不完整的问题，保留现有对象 |
 
 ### 5.3 选择参数
@@ -528,4 +532,4 @@ psql.exe -X -w -v ON_ERROR_STOP=1 -d "service=sc_archive" -c "SELECT current_dat
 恢复与风险 = 备份验证状态 / 暂停方法 / 需要处理的限制
 ```
 
-扩展的源代码和其他接口见 [项目仓库](https://github.com/LiukerSun/pg_sensor_compress)。核对版本时优先查看目标提交中的 `sensor_compress.control`、`sensor_compress--1.2--1.3.sql` 和 `sql/archive.sql`。
+扩展的源代码和其他接口见 [项目仓库](https://github.com/LiukerSun/pg_sensor_compress)。核对版本时优先查看目标提交中的 `sensor_compress.control`、`sensor_compress--1.3--1.4.sql` 和 `sql/archive_stats.sql`。

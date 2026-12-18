@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+# Never replace a database. Use a new VM for each run.
+sudo -u postgres createdb -T template0 -E UTF8 sc_clickbench
+sudo -u postgres psql -Xw -v ON_ERROR_STOP=1 -d sc_clickbench < create.sql
+sudo -u postgres psql -Xw -v ON_ERROR_STOP=1 -d sc_clickbench <<'SQL'
+CREATE EXTENSION sensor_compress VERSION '1.4';
+ALTER DATABASE sc_clickbench SET session_preload_libraries='sensor_compress';
+BEGIN;
+TRUNCATE hits;
+\copy hits FROM 'hits.tsv' WITH FREEZE
+COMMIT;
+CALL sensor_compress.configure_archive('hits','eventdate',0,86400);
+-- This index is used only while loading. Archive preparation, the temporary
+-- index, verification and reclaiming the empty heap are all in the load timer.
+CREATE INDEX load_eventdate ON hits(eventdate);
+ANALYZE hits;
+CREATE PROCEDURE pg_temp.archive_hits() LANGUAGE plpgsql AS $$
+DECLARE
+    batch bigint;
+    total bigint := 0;
+BEGIN
+    LOOP
+        batch := sensor_compress.compress_expired('hits',100000);
+        total := total + batch;
+        COMMIT;
+        EXIT WHEN batch=0;
+    END LOOP;
+    IF total<>99997497 OR EXISTS (SELECT FROM hits)
+       OR (SELECT sum(row_count) FROM hits_sc_blocks) IS DISTINCT FROM total
+       OR EXISTS (SELECT FROM hits_sc_blocks WHERE column_stats IS NULL) THEN
+        RAISE EXCEPTION 'Incomplete ClickBench load (% archived)',total;
+    END IF;
+END
+$$;
+CALL pg_temp.archive_hits();
+DROP INDEX load_eventdate;
+VACUUM (FULL, ANALYZE) hits;
+VACUUM ANALYZE hits_sc_blocks;
+SQL
+sync
