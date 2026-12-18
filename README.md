@@ -2,7 +2,7 @@
 
 PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的日志和事件表。应用照常用 `INSERT` 写入，近期明细和压缩后的历史数据都留在同一个数据库。
 
-[快速开始](#快速开始) · [使用限制](#使用限制) · [使用指南](docs/guide.md) · [性能测试](docs/benchmarks.md)
+[快速开始](#快速开始) · [AI 安装与配置手册](docs/AI_GUIDE.md) · [使用限制](#使用限制) · [使用指南](docs/guide.md) · [性能测试](docs/benchmarks.md)
 
 ## 工作原理
 
