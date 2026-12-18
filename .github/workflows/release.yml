@@ -21,10 +21,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build PGXS package, run regression and aggregate benchmarks, compare three databases
+      - name: Build PGXS package, run regression, compare three databases and measure performance
         id: package
         run: bash ci/check.sh "$GITHUB_RUN_NUMBER" "$RUNNER_TEMP/dist"
-      - name: Preserve tested binaries and source
+      - name: Verify raw performance samples and show the report
+        shell: bash
+        run: |
+          python3 -B ci/performance.py "$RUNNER_TEMP/dist/performance.json" > "$RUNNER_TEMP/replayed.md"
+          cmp "$RUNNER_TEMP/replayed.md" "$RUNNER_TEMP/dist/performance.md"
+          cat "$RUNNER_TEMP/replayed.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve tested binaries, source and performance report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sensor-compress-${{ steps.package.outputs.tag }}-${{ github.run_id }}
@@ -63,6 +69,7 @@ jobs:
           existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" |
             jq -r --arg ref "refs/tags/$TAG" '.[] | select(.ref == $ref) | .object.sha')
           [[ -z "$existing" || "$existing" == "$GITHUB_SHA" ]]
+          created=false
           if gh release view "$TAG" --json isDraft >/dev/null 2>&1; then
             [[ "$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')" == false ]]
           else
@@ -71,9 +78,44 @@ jobs:
               --notes "PostgreSQL 18 · Debian 13 amd64 · PGXS source · SHA-256
 
           Extension version ${TAG%.*}. Build $GITHUB_RUN_NUMBER from $GITHUB_SHA.
-          [Test run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · [Installation]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/1.4/AI_GUIDE.md)" \
-              *.deb *.tar.gz SHA256SUMS
+          [Test run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · [Installation]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/1.4/AI_GUIDE.md) · [Performance]($GITHUB_SERVER_URL/$GH_REPO/releases/download/$TAG/performance.md)" \
+              *.deb *.tar.gz performance.md performance.json SHA256SUMS
+            created=true
           fi
           [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$GITHUB_SHA" ]]
           gh release download "$TAG" --dir ../published
-          (cd ../published && sha256sum -c SHA256SUMS)
+          if [[ "$created" == true ]]; then
+            cmp SHA256SUMS ../published/SHA256SUMS
+          fi
+          cd ../published
+          sha256sum --strict -c SHA256SUMS
+          # A retry must also validate a complete release of this commit.
+          for file in "sensor_compress-${TAG#v}.tar.gz" \
+              "postgresql-18-sensor-compress_${TAG#v}_debian13-amd64.deb" performance.md performance.json; do
+            test -s "$file"
+            grep -Fxq "$(sha256sum "$file")" SHA256SUMS
+          done
+          jq -e --arg sha "$GITHUB_SHA" --arg ver "${TAG#v}" \
+            '.commit == $sha and .version == $ver' performance.json > /dev/null
+          echo "Verified [$TAG]($GITHUB_SERVER_URL/$GH_REPO/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
+
+  cleanup:
+    name: Clean up the released PR branch
+    needs: [verify, publish]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Delete only the unchanged branch of the matching merged PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        shell: bash
+        run: |
+          python3 -B ci/cleanup.py "$GITHUB_REPOSITORY" "$TAG" "$GITHUB_SHA" --apply | tee -a "$GITHUB_STEP_SUMMARY"

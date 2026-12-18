@@ -62,3 +62,4 @@ ROLLBACK;
 
 - [时序读数](docs/1.4/guide.md#时序读数) · [MQTT 与原始字节](docs/1.4/guide.md#mqtt-与原始字节) · [回归测试](sql/)
 - [历史查询性能与适用范围](docs/1.4/benchmarks/README.md) · [可复现的测试流程](docs/1.4/testing.md)
+- [开发、测试、性能分析、发版与分支清理](docs/1.4/release.md)
