@@ -1,0 +1,138 @@
+#ifndef SENSOR_COMPRESS_CODEC_H
+#define SENSOR_COMPRESS_CODEC_H
+
+#include "postgres.h"
+#include "funcapi.h"
+#include "lib/stringinfo.h"
+#include "port/pg_bswap.h"
+#include <math.h>
+
+#define MAX_POINTS 2048
+#define MAX_BYTES (8U * 1024 * 1024)
+#define MAX_SERIES (64U + MAX_POINTS * 30U)
+#define HEADER_SIZE 8
+#define SCALE 1000000000.0
+#define MAX_GRID INT64CONST(4503599627370496)
+
+typedef struct
+{
+    const unsigned char *pos;
+    const unsigned char *end;
+} Reader;
+
+typedef struct
+{
+    ReturnSetInfo *result;
+    int64 start;
+    int64 stop;
+    const char *format;
+    int points;
+    int segments;
+    int matched;
+    int decoded;
+    int models[5];
+    /* Optional projection buffer for the multi-field MQTT reader. */
+    int64 *times;
+    double *values;
+    int first;
+    int count;
+} ScanStats;
+
+pg_noreturn void sc_corrupt(void);
+bytea *sc_pack_arrays(const int64 *times, const double *values, int n, bool legacy, bool seek);
+void sc_scan_block(Datum arg, ScanStats *scan);
+bytea *sc_compress_body(const char *tag, const char *src, Size len, int level);
+bytea *sc_decompress_body(const char *tag, Datum arg, Size limit);
+void sc_encode_indexed(StringInfo buf, const int64 *times, const double *values,
+                       int n, int max_segment);
+void sc_scan_indexed(Reader *r, ScanStats *scan);
+
+/* Use unsigned arithmetic even for IEEE bit differences crossing the sign bit. */
+static inline uint64
+zigzag(uint64 bits)
+{
+    return (bits << 1) ^ (0 - (bits >> 63));
+}
+
+static inline uint64
+unzigzag(uint64 v)
+{
+    return (v >> 1) ^ (0 - (v & 1));
+}
+
+static inline void
+put_uint(StringInfo dst, uint64 v)
+{
+    while (v >= 128)
+    {
+        appendStringInfoCharMacro(dst, (v & 127) | 128);
+        v >>= 7;
+    }
+    appendStringInfoCharMacro(dst, v);
+}
+
+static inline uint64
+get_uint(Reader *r)
+{
+    uint64 value = 0;
+
+    for (int shift = 0; shift <= 63; shift += 7)
+    {
+        unsigned char b;
+
+        if (r->pos == r->end)
+            sc_corrupt();
+        b = *r->pos++;
+        if (shift == 63 && b > 1)
+            sc_corrupt();
+        value |= ((uint64) (b & 127)) << shift;
+        if (b < 128)
+            return value;
+    }
+    sc_corrupt();
+}
+
+static inline uint64
+gcd64(uint64 a, uint64 b)
+{
+    while (b)
+    {
+        uint64 rem = a % b;
+
+        a = b;
+        b = rem;
+    }
+    return a;
+}
+
+static inline uint64
+float_bits(double x)
+{
+    uint64 bits;
+
+    memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+
+static inline void
+emit_point(ScanStats *scan, int64 time_ns, double value, int index)
+{
+    if (scan->values)
+    {
+        if (!scan->count)
+            scan->first = index;
+        if (index != scan->first + scan->count || index >= MAX_POINTS)
+            sc_corrupt();
+        scan->times[scan->count] = time_ns;
+        scan->values[scan->count++] = value;
+    }
+    if (scan->result)
+    {
+        Datum row[2] = {Int64GetDatum(time_ns), Float8GetDatum(value)};
+        bool nulls[2] = {false, false};
+
+        tuplestore_putvalues(scan->result->setResult, scan->result->setDesc, row, nulls);
+    }
+}
+
+#endif
