@@ -1,6 +1,6 @@
 # 1.6 开发版 · 延迟物化和设备索引
 
-[验证报告与原始数据](benchmarks/README.md) · [1.5 列式格式和缓存](../1.5/README.md) · [归档限制](../../README.md#使用限制)
+[服务器实测](benchmarks/server/README.md) · [宽表和设备索引实验](benchmarks/README.md) · [1.5 列式格式和缓存](../1.5/README.md) · [归档限制](../../README.md#使用限制)
 
 普通表继续用 `INSERT`。归档仍由调度器分批调用。查询 `events_all` 同时读取原表和历史块。1.6 沿用 SCC1 列式格式，在读取历史块时先判断哪些行满足条件。设备索引按表选择开启。
 
