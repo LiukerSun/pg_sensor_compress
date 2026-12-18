@@ -2,7 +2,7 @@
 
 适用于 PostgreSQL 的传感器时序无损压缩扩展。用 SQL 批量写入读数，按通道和纳秒时间查单点或区间。需要保留报文原样时，还能按字节压缩和还原 MQTT 消息或任意二进制数据。
 
-[安装](#安装) · [快速上手](#快速上手) · [压缩原理](#压缩原理) · [全量测试](#全量测试) · [无损校验](#无损校验)
+[安装](#安装) · [普通表按时间归档](#普通表按时间归档) · [快速上手](#快速上手) · [压缩原理](#压缩原理) · [全量测试](#全量测试) · [无损校验](#无损校验)
 
 **9.78 亿行数据，使用插件后比普通 PostgreSQL 少占 298.73 GiB，节省 85.17%。** 随机读取一段 10 分钟的曲线，中位耗时从 18.720 ms 降到 1.777 ms。随机单点查询的中位耗时减少 21.2%，但较慢请求的耗时（P95）增加了 18.9%。
 
@@ -12,16 +12,16 @@
 
 ## 安装
 
-当前版本 **1.2**，已在 PostgreSQL **18.7** 上验证。下面两种安装方式任选一种，在仓库根目录执行。
+当前版本 **1.3**，已在 PostgreSQL **18.7** 上验证。下面两种安装方式任选一种，在仓库根目录执行。
 
 ### Docker 试用
 
 需要 Docker 和 OpenSSL。下列命令创建一个临时数据库，使用随机密码，不开放网络端口。
 
 ```sh
-docker build -t sensor-compress:1.2 .
+docker build -t sensor-compress:1.3 .
 docker run -d --rm --name sc-demo --network none \
-  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" sensor-compress:1.2
+  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" sensor-compress:1.3
 ```
 
 等容器初始化完成后连接。可用 `docker logs sc-demo` 查看启动进度。
@@ -51,12 +51,66 @@ sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```sql
 CREATE EXTENSION IF NOT EXISTS sensor_compress;
 SELECT extversion FROM pg_extension WHERE extname = 'sensor_compress';
--- 新安装应返回 1.2
+-- 新安装应返回 1.3
 ```
 
-已有 1.0 或 1.1 的库先备份，安装新版文件并重新连接使用旧版扩展的会话，再运行 `ALTER EXTENSION sensor_compress UPDATE TO '1.2';`。旧时序块仍可读取。业务角色需有该模式的 `USAGE` 和所用表、序列的相应权限。
+已有 1.0、1.1 或 1.2 的库先备份，安装新版文件并重新连接使用旧版扩展的会话，再运行 `ALTER EXTENSION sensor_compress UPDATE TO '1.3';`。旧时序块仍可读取。业务角色需有该模式的 `USAGE` 和所用表、序列的相应权限。
 
 > MQTT 表属于扩展。删除扩展会一并删除这些表。迁移前请备份，并在目标服务器安装兼容版本的解码器。
+
+## 普通表按时间归档
+
+1.3 支持在同一数据库、同一模式内归档普通关系表。业务仍用 `INSERT` 写入原表，**只有显式调用 `compress_expired` 才会移动过期行**。此功能适合以追加为主的日志、事件和读数。它不改变原有时序块或 MQTT 的写入方式。
+
+下面的示例在事务中创建临时表。两条历史记录在同一个小时内，归档后原表保留两行，查询视图仍返回四行。
+
+```sql
+BEGIN;
+CREATE TEMP TABLE events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    recorded_at timestamptz,
+    received_at timestamptz DEFAULT now(),
+    detail jsonb
+);
+CREATE INDEX ON events (recorded_at);
+
+CALL sensor_compress.configure_archive(
+    'pg_temp.events', 'recorded_at', hot_days => 7, block_seconds => 3600
+);
+
+INSERT INTO events (recorded_at, detail) VALUES
+    ('2000-01-01 00:10:00+00', '{"value": 1}'),
+    ('2000-01-01 00:20:00+00', '{"value": 2}'),
+    (now(), '{"value": 3}'),
+    (NULL, '{"value": 4}');
+
+SELECT sensor_compress.compress_expired('pg_temp.events', batch_size => 10000);
+SELECT count(*) FROM events;
+SELECT first_time, last_time, row_count FROM events_sc_blocks;
+SELECT * FROM events_all ORDER BY id;
+SELECT time_column, hot_days, block_seconds, time_unit, time_zone FROM events_sc_config;
+ROLLBACK;
+```
+
+### 配置
+
+- 由表所有者在有建表权限的模式中执行 `configure_archive`。第一个参数是原表，第二个参数必须是实际列名。每张表绑定一列，不从列名或写入时间推断。重复调用可修改保留天数和跨度，不能替换时间列或整数单位。
+- `hot_days` 必填，范围 0 到 100000。时间戳以每次语句开始时刻往前推 N 个 24 小时。只有严格早于该边界的行才会归档。0 表示已过去的时间都符合条件。等于边界、未来、NULL 和无穷时间留在原表。
+- `timestamptz` 按绝对时间处理。`timestamp` 和 `date` 使用首次绑定时保存的会话时区。`date` 按当地日期判断，严格早于今天减 N 天的日期才归档。建议给绑定列创建 B 树索引。
+- `integer` 和 `bigint` 必须显式指定 Unix 时间戳单位 `s`、`ms`、`us` 或 `ns`，例如 `CALL sensor_compress.configure_archive('public.events', 'ts_ms', 7, 300, 'ms');`。
+- `block_seconds` 为正整数，默认 3600。窗口从 Unix 纪元对齐，左闭右开。无时区类型按本地钟面时间分窗。不同批次可能在同一窗口内产生多个块。大窗口会按大小拆分。修改配置只影响以后的归档，已有块不重写，增加天数不会自动解压旧数据。
+
+### 定时执行与查询
+
+如果使用单独的调度角色，需授予业务模式和 `sensor_compress` 模式的 `USAGE`，原表的 `SELECT`、`DELETE` 以及至少一列的 `UPDATE`（供 `FOR UPDATE SKIP LOCKED` 加行锁使用），配置视图的 `SELECT`，归档表的 `INSERT` 和 `SELECT(row_count)`。业务写入角色无需归档权限。
+
+将 `SELECT sensor_compress.compress_expired('public.events', 10000);` 交给现有调度器。每次调用处理一批，按绑定列从早到晚选取。默认上限 10000 行，可设 1 到 100000 行。每批单独提交。函数返回本批实际归档的行数。并发任务跳过已锁定的行，返回 0 也可能是其他任务仍在处理。未安装调度器或写入触发器。
+
+- `events` 继续接收常规写入。迟到数据在下一次符合条件时处理。`events_all` 是只读查询视图，使用 `UNION ALL` 保留重复记录，合并原表和已归档行。查询历史时可能解码多个块，仅读取近期数据可直接查原表。
+- `events_sc_blocks` 存放压缩块和时间边界。`events_sc_config` 为配置视图。`events_sc_row` 固定归档行的列类型。上述对象属于业务模式，应与原表一并备份和恢复。只给需要历史数据的角色授予相应读取权限。
+- 每批在同一事务内移动完整行，用 PostgreSQL 复合类型序列化和 Zstandard 压缩，逐块解压并比较二进制表示。类型缺少必要的输入输出或二进制发送函数、校验失败、单行编码超过 8 MiB 等错误会回滚该批。表结构变更后会拒绝继续归档，迁移前先处理历史结构。
+
+**使用限制。** 仅支持独立普通表，拒绝分区、继承、行级安全、被外键引用以及有活动 DELETE 触发器或删除规则的表。归档后，原表的唯一约束和更新、删除操作只覆盖原表剩余行。不要将此功能用于需要跨历史行保持唯一性或频繁更新旧记录的表。清理旧版本由 PostgreSQL 的 VACUUM 处理，磁盘文件不会随归档立即缩小。
 
 ## 快速上手
 
@@ -168,7 +222,7 @@ ROLLBACK;
 
 SCZ2 在 SCT2 外再加一层 Zstd，读取时先解开外层。局部解码能减少数值计算，仍需取得并校验整个块。可用 `block_info` 的 `segments_read` 和 `values_decoded` 检查实际工作量。
 
-相关实现见 [时序与字节编解码](sensor_compress.c)、[分段预测与局部解码](indexed.c) 和 [MQTT 字段提取](mqtt.c)。在独立的测试集群安装扩展文件后，可用 `make with_llvm=no installcheck` 运行[三组回归测试](sql/)。
+相关实现见 [时序与字节编解码](sensor_compress.c)、[分段预测与局部解码](indexed.c)、[MQTT 字段提取](mqtt.c) 和 [普通表归档](sensor_compress--1.2--1.3.sql)。在独立的测试集群安装扩展文件后，可用 `make with_llvm=no installcheck` 运行[四组回归测试](sql/)。
 
 ## 全量测试
 
