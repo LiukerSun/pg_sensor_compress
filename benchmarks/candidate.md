@@ -15,6 +15,7 @@ python3 -B benchmarks/candidate_mixed.py --seconds 10 --output "$out/mixed.json"
 python3 -B benchmarks/candidate_mixed.py --seconds 3 --archivers 2 --move-batch 25 --output "$out/mixed-pressure.json"
 python3 -B benchmarks/candidate_memory.py --rows 100000 --clients 1 4 8 16 --budgets 0 1 16 --output "$out/memory.json"
 python3 -B benchmarks/candidate_memory.py --rows 1000000 --clients 1 8 16 --budgets 0 16 32 --output "$out/memory-pressure.json"
+python3 -B benchmarks/candidate_memory.py --rows 1000000 --clients 16 --budgets 0 16 32 --rounds 90 --output "$out/memory-loop.json"
 python3 -B benchmarks/check_candidate.py "$out"/*.json
 ```
 

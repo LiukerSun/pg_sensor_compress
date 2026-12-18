@@ -1,6 +1,8 @@
 """Fast checks of the reproducible parts of the candidate benchmarks."""
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+import gzip
 import io
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -68,6 +70,13 @@ class CandidateChecks(unittest.TestCase):
             verify({"status":"complete","rounds":9,"levels":[],"targets":[1000000]})
         with self.assertRaises(ValueError):
             verify({"status":"complete","rounds":9,"phases":[]})
+
+    def test_recorded_candidate_runs(self):
+        root = Path(__file__).resolve().parents[1] / "docs/1.5/benchmarks/candidate"
+        for name in ("scale", "mixed", "mixed-pressure", "memory", "memory-pressure", "memory-loop"):
+            with self.subTest(name=name), redirect_stdout(io.StringIO()):
+                with gzip.open(root / (name + ".json.gz"), "rt", encoding="utf8") as data:
+                    verify(json.load(data))
 
 
 if __name__ == "__main__":
