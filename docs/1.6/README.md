@@ -1,4 +1,4 @@
-# 1.6 开发版 · 延迟物化和设备索引
+# 1.6 · 延迟物化和设备索引
 
 [服务器实测](benchmarks/server/README.md) · [宽表和设备索引实验](benchmarks/README.md) · [1.5 列式格式和缓存](../1.5/README.md) · [归档限制](../../README.md#使用限制)
 
@@ -6,7 +6,9 @@
 
 ## 安装与升级
 
-目标环境为 PostgreSQL 18 和 UTF8 数据库。先备份并在测试实例演练恢复。Debian 系统从本分支源码构建。
+目标环境为 PostgreSQL 18 和 UTF8 数据库。先备份并在测试实例演练恢复。Debian 13 amd64 可从 [GitHub Releases](https://github.com/LiukerSun/pg_sensor_compress/releases) 下载 1.6 系列的 `.deb` 安装包和 `SHA256SUMS`。包版本末位为构建序号，数据库内的扩展版本为 `1.6`。
+
+如需从源码构建，在解压后的源码目录执行以下命令。
 
 ```sh
 sudo apt-get install build-essential postgresql-server-dev-18 libzstd-dev
@@ -21,7 +23,7 @@ sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 -- 新数据库
 CREATE EXTENSION sensor_compress VERSION '1.6';
 
--- 已有 1.5 的数据库只执行这一条
+-- 已有 1.4 或 1.5 的数据库只执行这一条
 ALTER EXTENSION sensor_compress UPDATE TO '1.6';
 ```
 

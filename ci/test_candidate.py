@@ -17,6 +17,13 @@ from process_memory import simultaneous_peak
 
 
 class CandidateChecks(unittest.TestCase):
+    def test_sql_version(self):
+        for module in (scale, memory, mixed):
+            self.assertIsNone(module.arguments([]).candidate_version)
+            for version in ("1.5", "1.6"):
+                self.assertEqual(module.arguments(["--candidate-version", version]).candidate_version,
+                                 version)
+
     def test_query_shape(self):
         for size in (10, 1000000, 10000000, 100000000):
             statements = scale.scenarios(size)

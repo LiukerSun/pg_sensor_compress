@@ -265,7 +265,7 @@ def workload(args, mode, stack, db, admin, info, hot, seed_end):
 
 def exercise(args, mode):
     with sample.databases(1) as (db,), ExitStack() as stack:
-        info = None if mode == "plain" else sample.install(db,args.candidate_dir,"1.5")
+        info = None if mode == "plain" else sample.install(db, args.candidate_dir, args.candidate_version)
         admin = client(stack,db,info)
         result = describe(admin,info or {"version": "native"})
         hot = int(scalar(admin, "SELECT floor(extract(epoch FROM clock_timestamp()))::integer;"))
@@ -306,6 +306,7 @@ def run(args):
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-dir", type=Path)
+    parser.add_argument("--candidate-version", help="SQL extension version (default: control file)")
     parser.add_argument("--output", type=Path, default=Path("mixed.json"))
     parser.add_argument("--seed", type=int, default=20000)
     parser.add_argument("--backlog", type=int, default=4000)

@@ -4,6 +4,8 @@
 
 ## 执行准备
 
+脚本默认使用扩展控制文件指定的版本。复测本文的 1.5 基线时使用对应构建，并在三个测量脚本中指定 `--candidate-version 1.5`。发布检查通过 `--candidate-version` 指定当前安装包的扩展版本。
+
 使用独立 PostgreSQL 18 实例、同主机的 Python 3.9+、psql、createdb 和 dropdb，以及可创建临时数据库、安装扩展的测试角色。内存测试需能读取自有后端进程，支持 Windows 和 Linux。配置 PGHOST、PGPORT、PGUSER 和 PGPASSFILE。保持直连，关闭连接池。大规模数据会产生大量 WAL 和 I/O，运行前检查磁盘余量、复制槽和归档设置。请勿在业务实例执行。
 
 安装方式见 [1.5 指南](../docs/1.5/README.md)。命令从仓库根目录执行。每个脚本也可追加 `--candidate-dir /path/to/stage`，指向包含 extension 子目录的隔离安装，控制文件的 module_pathname 指向该构建的共享库。客户端会记录隔离模块的 SHA-256。每次使用新的输出文件名，避免覆盖旧结果。

@@ -2,7 +2,7 @@ name: PostgreSQL 18 CI and release
 
 on:
   pull_request:
-    branches: [main, feat/archive-engine-1.5]
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:

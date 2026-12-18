@@ -92,7 +92,7 @@ def checkpoint(clients, n, rounds):
 
 def run(args):
     with sample.databases(2) as (plain, archive), ExitStack() as stack:
-        info = sample.install(archive, args.candidate_dir, "1.5")
+        info = sample.install(archive, args.candidate_dir, args.candidate_version)
         clients = {"plain": client(stack, plain), "on": client(stack, archive, info)}
         report = describe(clients["on"], info)
         report.update(rounds=args.rounds, targets=args.rows, levels=[], status="running",
@@ -124,6 +124,7 @@ def run(args):
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-dir", type=Path)
+    parser.add_argument("--candidate-version", help="SQL extension version (default: control file)")
     parser.add_argument("--rows", nargs="+", type=int, default=[1000000])
     parser.add_argument("--rounds", type=int, default=9)
     parser.add_argument("--output", type=Path, default=Path("scale.json"))

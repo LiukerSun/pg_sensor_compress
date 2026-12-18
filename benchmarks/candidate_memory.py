@@ -93,7 +93,7 @@ def phase(db, info, admin, count, budget, expected, args):
 
 def run(args):
     with sample.databases(1) as (db,), ExitStack() as stack:
-        info = sample.install(db, args.candidate_dir, "1.5")
+        info = sample.install(db, args.candidate_dir, args.candidate_version)
         admin = client(stack, db, info)
         if scalar(admin, """SELECT coalesce(inet_client_addr()=inet_server_addr(),true)
                              AND pg_backend_pid() IS NOT NULL;""") != "t":
@@ -127,6 +127,7 @@ def run(args):
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-dir", type=Path)
+    parser.add_argument("--candidate-version", help="SQL extension version (default: control file)")
     parser.add_argument("--clients", nargs="+", type=int, default=[1,4,8,16])
     parser.add_argument("--budgets", nargs="+", type=int, default=[0,1,16],
                         help="MiB per session, zero disables the cache")

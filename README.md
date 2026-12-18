@@ -2,7 +2,7 @@
 
 PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的日志和事件表。应用照常用 `INSERT` 写入，近期明细和压缩后的历史数据都留在同一个数据库。
 
-[快速开始](#快速开始) · [性能实测](#性能实测) · [1.6 开发版安装与升级](docs/1.6/README.md) · [1.5 文档](docs/1.5/README.md) · [1.4 文档](docs/1.4/README.md)
+[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [1.6 安装与升级](docs/1.6/README.md) · [1.5 文档](docs/1.5/README.md) · [1.4 文档](docs/1.4/README.md)
 
 ## 工作原理
 
