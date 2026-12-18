@@ -51,7 +51,8 @@ runuser -u postgres -- python3 -B benchmarks/candidate_scale.py \
 runuser -u postgres -- python3 -B benchmarks/candidate_memory.py \
     --candidate-version "$EXT_VERSION" --clients 1 2 --budgets 0 1 16 --output /tmp/memory.json
 runuser -u postgres -- python3 -B benchmarks/candidate_mixed.py \
-    --candidate-version "$EXT_VERSION" --seconds 2 --output /tmp/mixed.json
+    --candidate-version "$EXT_VERSION" --seconds 2 --writers 2 --archivers 2 \
+    --move-batch 1000 --output /tmp/mixed.json
 python3 -B benchmarks/check_candidate.py /tmp/scale.json /tmp/mixed.json /tmp/memory.json
 runuser -u postgres -- createdb baseline
 runuser -u postgres -- createdb realtime

@@ -20,7 +20,7 @@ class CandidateChecks(unittest.TestCase):
     def test_sql_version(self):
         for module in (scale, memory, mixed):
             self.assertIsNone(module.arguments([]).candidate_version)
-            for version in ("1.5", "1.6"):
+            for version in ("1.5", "1.6", "1.7"):
                 self.assertEqual(module.arguments(["--candidate-version", version]).candidate_version,
                                  version)
 
@@ -34,7 +34,9 @@ class CandidateChecks(unittest.TestCase):
     def test_bounds(self):
         cases = [(scale, ["--rows", "100", "50"]), (scale, ["--rounds","8"]),
                  (memory, ["--clients","0"]), (memory, ["--budgets","-1"]),
-                 (mixed, ["--move-batch","100001"]), (mixed, ["--write-hz","0"])]
+                 (mixed, ["--move-batch","100001"]), (mixed, ["--write-hz","0"]),
+                 (mixed, ["--writers","0"]), (mixed, ["--writers","17"]),
+                 (mixed, ["--reserve-gib","1"]), (mixed, ["--reserve-gib","-1"])]
         for module, argv in cases:
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 module.arguments(argv)

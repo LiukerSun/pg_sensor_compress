@@ -86,7 +86,13 @@ def mixed(data):
         seed_end = args.seed+args.backlog
         n = seed_end+len(raw["write"])*args.batch
         require(arm["final_rows_verified"] == n == arm["expected_rows"], "Final count")
-        require(all(x[3] == seed_end+i*args.batch for i,x in enumerate(raw["write"],1)), "Writer IDs")
+        writers = getattr(args, "writers", 1)
+        if writers > 1:
+            require({s[4] for s in raw["write"]} == set(range(writers)), "Missing writer")
+            require(len({arm["pids"][f"write{i}"] for i in range(writers)}) == writers, "Shared writer connection")
+        ends = [s[3] for s in raw["write"]]
+        require((sorted(ends) if writers > 1 else ends) ==
+                list(range(seed_end+args.batch,n+1,args.batch)), "Writer IDs")
         require(all(seed_end <= x[3] <= n for x in raw["read"]), "Reader IDs")
         moved = sum(v[3] for k,t in raw.items() if k.startswith("move") for v in t)
         require(moved == arm["moved_including_first"], "Actual moves")

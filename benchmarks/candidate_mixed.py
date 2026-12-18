@@ -3,8 +3,10 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import itertools
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 import time
@@ -84,7 +86,7 @@ COMMIT;
 
 
 def timeline(samples):
-    return {"first_start_ms": samples[0][0], "last_end_ms": samples[-1][1],
+    return {"first_start_ms": samples[0][0], "last_end_ms": max(s[1] for s in samples),
             **latency([s[2] for s in samples])}
 
 
@@ -128,7 +130,7 @@ def summarize(raw, args, active):
     if active and overlap <= 0:
         raise ValueError("No non-empty move overlapped both reads and writes")
     monitor = measured["monitor"]
-    elapsed = max(last_ms, measured["write"][-1][1]) - warm_ms
+    elapsed = max(last_ms, max(s[1] for s in measured["write"])) - warm_ms
     return {"lanes": stats, "windows": windows, "overlap_ms": overlap,
             "observed_rows_s": 1000*len(measured["write"])*args.batch/elapsed,
             "peak_pending": max(row[2] for row in monitor),
@@ -147,7 +149,15 @@ def workload(args, mode, stack, db, admin, info, hot, seed_end):
     first = snapshot.execute(read)
     if check_read(first, seed_end) != seed_end:
         raise ValueError("Unexpected initial rows")
-    rates = {"write": args.write_hz, "read": args.read_hz, "monitor": 2}
+    # In-flight writers can finish out of ID order. Check visible values
+    # on every read, then require an exact contiguous prefix after joining.
+    multi = args.writers > 1
+    sequence = itertools.count(seed_end + 1, args.batch)
+    live = (f"""SELECT count(*),bool_and(device=id%16 AND reading=-id AND
+               ts={timestamp_sql(seed_end,hot,"id")}),sum(reading) FILTER
+               (WHERE ts<{cutoff} AND device=1) FROM {table};""" if multi else read)
+    rates = {"read": args.read_hz, "monitor": 2}
+    rates.update({f"write{i}": args.write_hz for i in range(args.writers)})
     if mode == "archive":
         rates.update({f"move{i}": args.move_hz for i in range(args.archivers)})
     sessions = {k: client(stack, db, info) for k in rates}
@@ -184,22 +194,30 @@ def workload(args, mode, stack, db, admin, info, hot, seed_end):
                     break
                 at = (before-start)*1000
                 if key == "monitor":
+                    if args.reserve_gib and shutil.disk_usage(args.data_volume).free < args.reserve_gib*2**30:
+                        raise RuntimeError("Database volume reserve reached")
                     size, locks = map(int, c.execute(watch).strip().split(b","))
                     samples.append([at,(time.monotonic()-start)*1000,size,locks])
                 else:
-                    if key == "write":
-                        sql = insert(last_id+1,last_id+args.batch,seed_end,hot)
+                    if key.startswith("write"):
+                        begin_id = next(sequence)
+                        sql = insert(begin_id,begin_id+args.batch-1,seed_end,hot)
                     elif key == "read":
-                        sql = read
+                        sql = live
                     else:
                         sql = move
                     elapsed, output = c.measure(sql)
                     end = (time.monotonic()-start)*1000
-                    if key == "write":
-                        last_id += args.batch
-                        value = last_id
+                    if key.startswith("write"):
+                        value = begin_id+args.batch-1
                     elif key == "read":
-                        value = check_read(output, seed_end)
+                        if multi:
+                            fields = output.strip().split(b",")
+                            if len(fields) != 3 or fields[1] != b"t":
+                                raise ValueError("Inconsistent visible row in concurrent snapshot")
+                            value = int(fields[0])
+                        else:
+                            value = check_read(output, seed_end)
                         if value < last_id:
                             raise ValueError("Read snapshot went backwards")
                         last_id = value
@@ -217,6 +235,16 @@ def workload(args, mode, stack, db, admin, info, hot, seed_end):
 
     with ThreadPoolExecutor(max_workers=len(sessions)) as pool:
         raw = dict(zip(sessions, pool.map(lane, sessions)))
+    writes = []
+    for i in range(args.writers):
+        writer = raw.pop(f"write{i}")
+        if not writer:
+            raise ValueError("Idle writer")
+        writes.extend(row + ([i] if multi else []) for row in writer)
+    raw["write"] = sorted(writes)
+    if not multi:
+        pids["write"] = pids.pop("write0")
+        sessions["write"] = sessions.pop("write0")
     elapsed = time.monotonic() - start
     wal = int(scalar(admin, "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),"
                             f"'{start_lsn}');"))
@@ -288,10 +316,13 @@ def exercise(args, mode):
 
 
 def run(args):
-    report = {"settings": {k:v for k,v in vars(args).items() if k not in ("candidate_dir","output")},
+    report = {"settings": {k:v for k,v in vars(args).items() if k not in ("candidate_dir","output","data_volume")},
               "started": utc(), "status": "running", "arms": {},
               "fields": ["start_ms","end_ms","sql_ms","max_id_or_rows_moved"],
               "monitor_fields": ["start_ms","end_ms","backlog","lock_waiters"]}
+    if args.writers > 1:
+        report["writer_fields"] = ["start_ms","end_ms","sql_ms","last_id","writer"]
+        report["fields"][3] = "visible_count_or_rows_moved"
     for mode in MODES:
         result = exercise(args,mode)
         report["arms"][mode] = result
@@ -313,16 +344,20 @@ def arguments(argv=None):
     parser.add_argument("--seconds", type=int, default=10, help="duration of each consecutive window")
     parser.add_argument("--rounds", type=int, default=9, help="windows after the first warm-up window")
     parser.add_argument("--archivers", type=int, default=1)
-    parser.add_argument("--write-hz", type=int, default=20)
+    parser.add_argument("--write-hz", type=int, default=20, help="transactions per writer per second")
+    parser.add_argument("--writers", type=int, default=1)
+    parser.add_argument("--data-volume", type=Path)
+    parser.add_argument("--reserve-gib", type=int, default=0)
     parser.add_argument("--read-hz", type=int, default=5)
     parser.add_argument("--move-hz", type=int, default=5)
     parser.add_argument("--move-batch", type=int, default=500)
     parser.add_argument("--batch", type=int, default=100)
     args = parser.parse_args(argv)
-    if (args.rounds < 9 or not 1 <= args.seed <= 100000 or not 1 <= args.move_batch <= 100000 or
+    if (args.reserve_gib < 0 or (args.reserve_gib and not args.data_volume) or not 1 <= args.writers <= 16
+            or args.rounds < 9 or not 1 <= args.seed <= 100000 or not 1 <= args.move_batch <= 100000 or
             min(args.seconds,args.backlog,args.batch,args.write_hz,args.read_hz,
                 args.move_hz,args.archivers) < 1 or
-            args.seed+args.backlog+args.seconds*(args.rounds+1)*args.write_hz*args.batch > 2**31-1):
+            args.seed+args.backlog+args.seconds*(args.rounds+1)*args.write_hz*args.batch*args.writers > 2**31-1):
         parser.error("Invalid duration, round count, rate or batch size")
     return args
 
