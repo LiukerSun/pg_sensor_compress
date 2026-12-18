@@ -272,12 +272,28 @@ def benchmark(report, sessions, lines, rounds, reference):
     report["backend_pids"] = {k: session.pid for k, session in sessions.items()}
     if len(set(report["backend_pids"].values())) != len(sessions):
         raise ValueError("The comparison arms must have independent sessions")
+    metrics = sessions["on"].execute(
+        "SELECT to_regprocedure('sensor_compress.archive_metrics(boolean)') IS NOT NULL;"
+    ).strip() == b"t"
     for i, original in enumerate(lines, 1):
         archived = original.replace(" FROM hits", " FROM hits_all")
         if archived == original:
             raise ValueError(f"Check relation in query {i}")
         statements = {k: original if k == "plain" else archived for k in sessions}
         q = query_trial(i, sessions, statements, rounds)
+        if report["suite"] == "clickbench" and i == 31:
+            # The upstream query limits by count only. Preserve the original
+            # timing and digest, then compare every group in a total order.
+            hashes = {}
+            for mode, session in sessions.items():
+                sql = statements[mode].split(" ORDER BY c DESC LIMIT ")[0]
+                if sql == statements[mode]:
+                    raise ValueError("Unexpected Q31 shape")
+                result = session.execute(sql + " ORDER BY c DESC, SearchEngineID, ClientIP;")
+                hashes[mode] = hashlib.sha256(result).hexdigest()
+            if len(set(hashes.values())) != 1:
+                raise ValueError("Q31 groups differ")
+            q.update(all_groups_sha256=hashes, all_groups=len(result.splitlines()))
         if report["suite"] == "projections":
             q.update(width=WIDTHS[i - 1], sql=original)
             if (not q["stable"] or not q["plain_on_equal"] or not q[reference + "_on_equal"]
@@ -287,10 +303,16 @@ def benchmark(report, sessions, lines, rounds, reference):
             # compressed column ranges were read, decompressed or converted to Datum.
             q["buffer_plans"] = {}
             for mode, session in sessions.items():
+                if metrics and mode == "on":
+                    session.execute("SELECT sensor_compress.archive_metrics(true);")
                 output = session.execute("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) "
                                          + statements[mode])
                 field, = next(csv.reader(io.StringIO(output.decode())))
                 q["buffer_plans"][mode] = json.loads(field)[0]
+                if metrics and mode == "on":
+                    output = session.execute("SELECT sensor_compress.archive_metrics(true);")
+                    field, = next(csv.reader(io.StringIO(output.decode())))
+                    q["archive_metrics"] = json.loads(field)
         plan = sessions["on"].execute("EXPLAIN (VERBOSE,COSTS OFF) " + archived)
         q["plan"] = plan.decode().splitlines()
         q["stats_plan"] = b"__sc_partial_" in plan
@@ -347,6 +369,10 @@ def run(report, args, plain, archive, previous=None):
         else:
             sessions["off"] = connect(stack, archive, report["archive"], report["toggle"], False)
         sessions["on"] = connect(stack, archive, report["archive"], report["toggle"])
+        report["serial"] = args.serial
+        if args.serial:
+            for conn in sessions.values():
+                conn.execute("SET max_parallel_workers_per_gather=0;")
         benchmark(report, sessions, lines, args.rounds, "previous" if previous else "off")
     if args.profile_decoder:
         with ExitStack() as stack:
@@ -365,6 +391,7 @@ def arguments(argv=None):
     parser.add_argument("--baseline-version", help="SQL extension version under --compare")
     parser.add_argument("--rounds", type=int, default=9, help="measured rounds per query, minimum 9")
     parser.add_argument("--suite", choices=("clickbench", "projections"), default="clickbench")
+    parser.add_argument("--serial", action="store_true", help="disable parallel queries in every timed arm")
     parser.add_argument("--profile-decoder", action="store_true", help="probe legacy row-array payloads")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)

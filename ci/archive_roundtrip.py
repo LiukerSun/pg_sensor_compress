@@ -1,0 +1,86 @@
+"""Exercise upgrade, independent snapshots, role changes and pg_dump on PG18."""
+import argparse
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+from clickbench import sample
+
+
+def check(source, restored, directory):
+    info = sample.install(source, directory, "1.4")
+    setup = ""
+    env = dict(sample.ENV)
+    if directory:
+        root = directory.resolve(strict=True).as_posix()
+        setup = f"SET extension_control_path={sample.literal(root)};"
+        env["PGOPTIONS"] = env.get("PGOPTIONS", "") + " -c extension_control_path=" + root
+    sample.psql(source, setup + """
+        CREATE TABLE events(ts int, device int, r text, amount numeric(15,4));
+        INSERT INTO events SELECT i,i%13,md5(i::text),i/3.0 FROM generate_series(0,199) i;
+        CREATE TABLE expected AS TABLE events;
+        CALL sensor_compress.configure_archive('events','ts',0,10,'s');
+        SELECT sensor_compress.compress_expired('events',100);
+        ALTER EXTENSION sensor_compress UPDATE TO '1.5';
+        CALL sensor_compress.configure_archive('events','ts',0,10,'s');
+        SELECT sensor_compress.compress_expired('events',90);
+        """)
+    digest = "SELECT md5(record_send(t)) FROM events_all AS t ORDER BY 1;"
+    expected = sample.psql(source, digest.replace("events_all", "expected"))
+    if len(expected.splitlines()) != 200 or sample.psql(source, digest) != expected:
+        raise ValueError("Mixed-format read failed before dump")
+    with tempfile.TemporaryDirectory() as tmp:
+        backup = str(Path(tmp) / "mixed.dump")
+        subprocess.run(["pg_dump", "-w", "-Fc", "-d", source, "-f", backup], check=True, env=env)
+        subprocess.run(["pg_restore", "-w", "-1", "-e", "-d", restored, backup], check=True, env=env)
+    if sample.psql(restored, digest) != expected:
+        raise ValueError("Mixed-format archive changed after pg_restore")
+
+    with ExitStack() as stack:
+        reader = sample.connect(stack, restored, info, "sensor_compress.enable_archive_cache")
+        writer = sample.connect(stack, restored, info)
+        reader.execute("BEGIN ISOLATION LEVEL REPEATABLE READ;")
+        if reader.execute(digest) != expected:
+            raise ValueError("Bad initial snapshot")
+        writer.execute("BEGIN; SELECT sensor_compress.compress_expired('events'); ROLLBACK;")
+        if writer.execute("SELECT count(*) FROM events;").strip() != b"10":
+            raise ValueError("Aborted archive lost rows")
+        writer.execute("""SELECT sensor_compress.compress_expired('events');
+            SELECT sensor_compress.repack_archive('events');
+            UPDATE events_sc_blocks SET column_stats=NULL;
+            SELECT sensor_compress.backfill_archive_stats('events');
+            INSERT INTO events VALUES (300,1,'new',NULL);""")
+        if reader.execute(digest) != expected:
+            raise ValueError("Concurrent archive changed an old snapshot")
+        reader.execute("COMMIT;")
+        if len(reader.execute(digest).splitlines()) != 201:
+            raise ValueError("Fresh snapshot missed newly committed rows")
+
+        # The role exists only inside this transaction and owns no objects.
+        role = "sc_reader_" + secrets.token_hex(6)
+        reader.execute(f"""BEGIN;
+            CREATE ROLE {role} NOLOGIN;
+            GRANT USAGE ON SCHEMA sensor_compress TO {role};
+            GRANT SELECT ON events_all TO {role};
+            SELECT sensor_compress.archive_metrics(true);
+            SET LOCAL ROLE {role};""")
+        if reader.execute(digest) != writer.execute(digest):
+            raise ValueError("View-only reader returned different data")
+        if reader.execute("""SELECT has_table_privilege('events_sc_blocks','select'),
+            (sensor_compress.archive_metrics()->>'misses')::int>0;""").strip() != b"f,t":
+            raise ValueError("Unexpected permissions or shared cache after role change")
+        reader.execute("ROLLBACK;")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate-dir", type=Path)
+    args = parser.parse_args()
+    with sample.databases(2) as (source, restored):
+        check(source, restored, args.candidate_dir)
+    print("Mixed-format backup, snapshot and role checks passed")

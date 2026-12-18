@@ -5,7 +5,7 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-    build-essential postgresql-server-dev-18 libzstd-dev > /tmp/apt-log ||
+    build-essential postgresql-server-dev-18 libzstd-dev python3 > /tmp/apt-log ||
     { tail -100 /tmp/apt-log; exit 1; }
 
 export PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
@@ -43,6 +43,7 @@ runuser -u postgres -- make PG_CONFIG="$PG_CONFIG" with_llvm=no \
     cat regression.diffs /tmp/pg.log
     exit 1
 }
+runuser -u postgres -- python3 -B ci/archive_roundtrip.py
 runuser -u postgres -- createdb baseline
 runuser -u postgres -- createdb realtime
 runuser -u postgres -- psql -Xw -v ON_ERROR_STOP=1 -d realtime \
