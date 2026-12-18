@@ -2,7 +2,7 @@
 
 [返回首页](../../README.md) · [1.4 聚合与 ClickBench](benchmarks/README.md) · [安装与归档手册](AI_GUIDE.md) · [自动发布](release.md)
 
-本流程分两层。每次主分支推送和面向主分支的 PR 运行可重复的数据正确性检查。需要决定归档策略或评估性能变化时，另在固定硬件上做三库压测。GitHub 托管运行器的速度不作为发布门槛。
+本流程分两层。主分支推送、指向主分支的 PR 和手动运行都会检查正确性并生成性能报告。需要决定归档策略或评估跨版本性能变化时，另在固定硬件上做三库压测。GitHub 托管运行器的速度不作为发布门槛。
 
 ## 1. 定义通过条件
 
@@ -41,10 +41,30 @@ bash ci/check.sh 0 "$out"
 | [archive_stats](../../sql/archive_stats.sql) | 1.3 升级、旧块回填、空值、权限、完整块跳过解码和边界回退 | [archive_stats.out](../../expected/archive_stats.out) |
 | [archive_pruning](../../sql/archive_pruning.sql) | 明细查询、时间和数值边界、类型转换、OR、NULL 与未知元数据 | [archive_pruning.out](../../expected/archive_pruning.out) |
 
-CI 另外执行[聚合专项测试](../../benchmarks/archive_stats.sql)，使用 10,000 行历史数据、500 行热数据和两轮计时，核对计划和结果。[预筛选测试](../../benchmarks/archive_pruning.sql)还检查历史明细查询的实际解码块数。性能报告用更大样本单独运行。见[复现手册](../../benchmarks/clickbench/README.md)。
-
 3. [对照脚本](../../ci/parity.py) 在 MySQL 8.0 和同一 PostgreSQL 集群的两个独立数据库中执行。一个 PG 库验证未启用插件，另一个启用当前扩展。每组各建两张新表，每张插入 200 行。逐行提交和每次 100 行分别产生 200 块和 2 块。
 4. 对三组结果统一时间格式、按主键排序、逐字段比较。每档输出行数和 SHA-256。任何一个进程非零退出都阻止发布。小样本只验证写入协议与无损性。
+
+### 2.1 CI 性能分析
+
+[测量脚本](../../ci/performance.py)复用测试过的安装包。下列内容与产物保存在一起，PR 的 Actions 摘要展示 Markdown 报告。发布版也会附带报告和样本。
+
+| 指标 | 数据和方法 | 核验条件 |
+| --- | --- | --- |
+| 三库写入 | 1 行和 100 行两档，各预热一轮，按三组的 6 种顺序轮换。每组每轮单连接执行 100 笔事务 | 同步提交设置、逐行内容、每笔归档行数、无积压、各轮样本完整 |
+| [归档成本](../../benchmarks/archive_cost.sql) | 同一插件分别使用升级前创建和升级后新建的绑定，各归档 10 万行 | 载荷一致，新绑定带有统计 |
+| [聚合](../../benchmarks/archive_stats.sql) | 10 万行历史数据和 5,000 行热数据，测试全表、时间范围和回退 | 结果相同，执行计划按预期改写或回退 |
+| [预筛选](../../benchmarks/archive_pruning.sql) | 10 万行、200 块，测试时间、数值、OR、无匹配和文本过滤 | 两侧结果一致，开启后分别解码 2、1、2、0、200 块 |
+
+写入用相邻两次数据库时间戳之差近似一次事务耗时。包含事务、提交、SQL 客户端交互及采样开销，排除建连、建表和结果核对。每轮取最近秩 P50、P95、P99，表中报告各轮中位数。同步组在提交前显式执行压缩。写入对照仅反映这一轮的同机串行样本。
+
+三个 SQL 专项均预热后交替计时 9 轮。聚合记录动态 SQL 的执行耗时，预筛选记录 EXPLAIN ANALYZE 执行时间。比较同一场景的两种路径。原始 JSON 保留数据库版本、持久化设置、每笔写入耗时、行摘要和 SQL 计时输出。
+
+使用本次提交的脚本复算报告。CI 会逐字比对，缺轮、错误结果或复算不符均阻止发布。
+
+```bash
+python3 -B ci/performance.py "$out/performance.json" > "$out/replayed.md"
+cmp "$out/performance.md" "$out/replayed.md"
+```
 
 ## 3. 性能试验准备
 

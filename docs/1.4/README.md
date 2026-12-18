@@ -9,4 +9,4 @@
 - [历史查询、聚合优化和旧块回填](archive-stats.md)
 - [测试流程](testing.md)和[实测报告](benchmarks/README.md)
 - [ClickBench 复现与投稿准备](../../benchmarks/clickbench/README.md)
-- [构建包、校验与发布](release.md)
+- [开发、测试、性能分析、发版与分支清理](release.md)
