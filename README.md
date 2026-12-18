@@ -66,7 +66,7 @@ ROLLBACK;
 
 两条查询的结果已逐轮核对。MySQL 和原生 PG 查 1,401 万行的索力表，1.7 在合并视图里筛选该来源。全年趋势耗时仍为原生 PG 的 **3.44 倍**。MySQL 成绩作为固定历史参考。后续版本从同一份原生 PG 快照重新测量。
 
-[5 亿行样本的口径和原始记录](docs/1.7/benchmarks/README.md#5-亿行实测)
+[5 亿行样本的口径和原始记录](docs/1.7/benchmarks/README.md#5-亿行实测) · [GitHub Actions 从阿里云快照复测](docs/1.7/aliyun-benchmark.md)
 
 ### 全字段对照
 
