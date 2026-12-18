@@ -1,0 +1,13 @@
+{
+  "system": "PostgreSQL 18 + sensor_compress 1.4 (archive statistics)",
+  "proprietary": "yes",
+  "hardware": "cpu",
+  "tuned": "yes",
+  "category": "enthusiast",
+  "tags": [
+    "C",
+    "PostgreSQL compatible",
+    "row-oriented",
+    "compression"
+  ]
+}

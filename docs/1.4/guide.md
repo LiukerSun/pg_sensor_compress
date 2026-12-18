@@ -1,19 +1,19 @@
 # sensor_compress 使用指南
 
-[返回首页](../README.md) · [安装与升级](#安装) · [普通表归档](#普通表按时间归档) · [时序读数](#时序读数) · [MQTT 与原始字节](#mqtt-与原始字节) · [压缩原理](#压缩原理)
+[返回首页](../../README.md) · [安装与升级](#安装) · [普通表归档](#普通表按时间归档) · [时序读数](#时序读数) · [MQTT 与原始字节](#mqtt-与原始字节) · [压缩原理](#压缩原理)
 
 ## 安装
 
-当前版本 **1.3**，已在 PostgreSQL **18.7** 上验证。下面两种安装方式任选一种，在仓库根目录执行。
+本分支版本 **1.4**，已在 PostgreSQL **18.7** 上验证。下面两种安装方式任选一种，在仓库根目录执行。
 
 ### Docker 试用
 
 需要 Docker 和 OpenSSL。下列命令创建一个临时数据库，使用随机密码，不开放网络端口。
 
 ```sh
-docker build -t sensor-compress:1.3 .
+docker build -t sensor-compress:1.4 .
 docker run -d --rm --name sc-demo --network none \
-  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" sensor-compress:1.3
+  -e POSTGRES_PASSWORD="$(openssl rand -hex 24)" sensor-compress:1.4
 ```
 
 等容器初始化完成后连接。可用 `docker logs sc-demo` 查看启动进度。
@@ -43,16 +43,16 @@ sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```sql
 CREATE EXTENSION IF NOT EXISTS sensor_compress;
 SELECT extversion FROM pg_extension WHERE extname = 'sensor_compress';
--- 新安装应返回 1.3
+-- 新安装应返回 1.4
 ```
 
-已有 1.0、1.1 或 1.2 的库先备份，安装新版文件并重新连接使用旧版扩展的会话，再运行 `ALTER EXTENSION sensor_compress UPDATE TO '1.3';`。旧时序块仍可读取。业务角色需有该模式的 `USAGE` 和所用表、序列的相应权限。
+已有 1.0 至 1.3 的库先备份，安装新版文件并重新连接使用旧版扩展的会话，再运行 `ALTER EXTENSION sensor_compress UPDATE TO '1.4';`。旧时序块仍可读取。已有普通表绑定按[1.4 统计指南](archive-stats.md)更新。业务角色需有该模式的 `USAGE` 和所用表、序列的相应权限。
 
 > MQTT 表属于扩展。删除扩展会一并删除这些表。迁移前请备份，并在目标服务器安装兼容版本的解码器。
 
 ## 普通表按时间归档
 
-1.3 支持在同一数据库、同一模式内归档普通关系表。业务仍用 `INSERT` 写入原表，**只有显式调用 `compress_expired` 才会移动过期行**。此功能适合以追加为主的日志、事件和读数。它不改变原有时序块或 MQTT 的写入方式。
+从 1.3 起可在同一数据库、同一模式内归档普通关系表。业务仍用 `INSERT` 写入原表，**只有显式调用 `compress_expired` 才会移动过期行**。此功能适合以追加为主的日志、事件和读数。它不改变原有时序块或 MQTT 的写入方式。
 
 下面的示例在事务中创建临时表。两条历史记录在同一个小时内，归档后原表保留两行，查询视图仍返回四行。
 
@@ -98,7 +98,7 @@ ROLLBACK;
 
 将 `SELECT sensor_compress.compress_expired('public.events', 10000);` 交给现有调度器。每次调用处理一批，按绑定列从早到晚选取。默认上限 10000 行，可设 1 到 100000 行。每批单独提交。函数返回本批实际归档的行数。并发任务跳过已锁定的行，返回 0 也可能是其他任务仍在处理。未安装调度器或写入触发器。
 
-- `events` 继续接收常规写入。迟到数据在下一次符合条件时处理。`events_all` 是只读查询视图，使用 `UNION ALL` 保留重复记录，合并原表和已归档行。查询历史时可能解码多个块，仅读取近期数据可直接查原表。
+- `events` 继续接收常规写入。迟到数据在下一次符合条件时处理。`events_all` 是只读查询视图，使用 `UNION ALL` 保留重复记录，合并原表和已归档行。1.4 可按[时间和数值预筛选](archive-stats.md#历史明细预筛选)跳过不相关的块。只查近期数据时可直接查原表。
 - `events_sc_blocks` 存放压缩块和时间边界。`events_sc_config` 为配置视图。`events_sc_row` 固定归档行的列类型。上述对象属于业务模式，应与原表一并备份和恢复。只给需要历史数据的角色授予相应读取权限。
 - 每批在同一事务内移动完整行，用 PostgreSQL 复合类型序列化和 Zstandard 压缩，逐块解压并比较二进制表示。类型缺少必要的输入输出或二进制发送函数、校验失败、单行编码超过 8 MiB 等错误会回滚该批。表结构变更后会拒绝继续归档，迁移前先处理历史结构。
 
@@ -214,4 +214,4 @@ ROLLBACK;
 
 SCZ2 在 SCT2 外再加一层 Zstd，读取时先解开外层。局部解码能减少数值计算，仍需取得并校验整个块。可用 `block_info` 的 `segments_read` 和 `values_decoded` 检查实际工作量。
 
-相关实现见 [时序与字节编解码](../sensor_compress.c)、[分段预测与局部解码](../indexed.c)、[MQTT 字段提取](../mqtt.c) 和 [普通表归档](../sensor_compress--1.2--1.3.sql)。在独立的测试集群安装扩展文件后，可用 `make with_llvm=no installcheck` 运行[四组回归测试](../sql/)。
+相关实现见 [时序与字节编解码](../../sensor_compress.c)、[分段预测与局部解码](../../indexed.c)、[MQTT 字段提取](../../mqtt.c)、[普通表归档](../../sensor_compress--1.2--1.3.sql)和[块统计](../../sensor_compress--1.3--1.4.sql)。在独立的测试集群安装扩展文件后，可用 `make with_llvm=no installcheck` 运行[六组回归测试](../../sql/)。

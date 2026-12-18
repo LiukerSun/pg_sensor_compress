@@ -1,0 +1,795 @@
+/* Block pruning and transparent scalar aggregates on 1.4 archive views.
+ *
+ * Keep the rewritten view, its relation locks, permissions and snapshot.
+ * Full blocks emit a single placeholder row plus partial aggregates. Other
+ * blocks still run the original decoder. No SPI or catalog DDL in planning.
+ */
+#include "postgres.h"
+#include "fmgr.h"
+
+#include "access/stratnum.h"
+#include "catalog/dependency.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_collation_d.h"
+#include "access/htup_details.h"
+#include "catalog/pg_proc.h"
+#include "commands/extension.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "optimizer/planner.h"
+#include "parser/parse_coerce.h"
+#include "parser/parsetree.h"
+#include "utils/builtins.h"
+#include "utils/fmgroids.h"
+#include "utils/guc.h"
+#include "utils/lsyscache.h"
+#include "utils/typcache.h"
+
+static planner_hook_type previous_planner;
+static bool enable_archive_stats = true;
+
+typedef struct
+{
+    RangeTblEntry *view;
+    Query *set;
+    SetOperationStmt *op;
+    Query *hot;
+    Query *cold;
+    FuncExpr *unnest;
+    FuncExpr *read;
+    Var *stats;
+    Var *nrows;
+    Var *lo;
+    Var *hi;
+    Oid rowrel;
+    int time_att;
+    Node *whole;
+    Node *overlap;
+    Bitmapset *needed;
+} Archive;
+
+enum Field { NVALUES, LOW, HIGH, TOTAL };
+
+static bool
+simple_select(Query *q)
+{
+    return q->commandType == CMD_SELECT && !q->hasSubLinks &&
+        !q->hasWindowFuncs && !q->hasTargetSRFs && !q->hasRowSecurity &&
+        !q->groupClause && !q->groupingSets && !q->havingQual &&
+        !q->distinctClause && !q->sortClause && !q->cteList &&
+        !q->limitOffset && !q->limitCount && !q->rowMarks;
+}
+
+/* PG18 adds a synthetic grouping RTE. It does not introduce another
+ * input relation and does not change Vars in the pre-grouping WHERE. */
+static bool
+one_source(Query *q)
+{
+    if (list_length(q->rtable) == 1)
+        return true;
+#if PG_VERSION_NUM >= 180000
+    if (list_length(q->rtable) == 2 &&
+        lsecond_node(RangeTblEntry, q->rtable)->rtekind == RTE_GROUP)
+        return true;
+#endif
+    return false;
+}
+
+/* Only the view shape emitted by configure_archive can supply block facts.
+ * In particular, never replace an arbitrary function or a filtered join. */
+static bool
+match_archive(Query *q, Archive *a)
+{
+    RangeTblEntry *left, *right, *blocks, *rows;
+    RangeTblFunction *rtf;
+    JoinExpr *join;
+    FuncExpr *read;
+    Const *time;
+    Oid ext;
+    int i;
+    ListCell *cell;
+
+    if (q->commandType != CMD_SELECT || q->hasRowSecurity || q->setOperations ||
+        !one_source(q) || list_length(q->jointree->fromlist) != 1 ||
+        !IsA(linitial(q->jointree->fromlist), RangeTblRef) ||
+        linitial_node(RangeTblRef, q->jointree->fromlist)->rtindex != 1)
+        return false;
+    a->view = linitial_node(RangeTblEntry, q->rtable);
+    if (a->view->rtekind != RTE_SUBQUERY || a->view->relkind != RELKIND_VIEW ||
+        a->view->security_barrier || a->view->securityQuals)
+        return false;
+    a->set = a->view->subquery;
+    if (!simple_select(a->set) || !a->set->setOperations || !IsA(a->set->setOperations, SetOperationStmt)
+        || list_length(a->set->rtable) != 2)
+        return false;
+    a->op = (SetOperationStmt *) a->set->setOperations;
+    if (a->op->op != SETOP_UNION || !a->op->all ||
+        !IsA(a->op->larg, RangeTblRef) || !IsA(a->op->rarg, RangeTblRef) ||
+        ((RangeTblRef *) a->op->larg)->rtindex != 1 ||
+        ((RangeTblRef *) a->op->rarg)->rtindex != 2)
+        return false;
+    left = rt_fetch(1, a->set->rtable);
+    right = rt_fetch(2, a->set->rtable);
+    if (left->rtekind != RTE_SUBQUERY || right->rtekind != RTE_SUBQUERY)
+        return false;
+    a->hot = left->subquery;
+    a->cold = right->subquery;
+    if (!simple_select(a->hot) || !simple_select(a->cold) ||
+        a->hot->hasAggs || a->cold->hasAggs ||
+        a->hot->setOperations || a->cold->setOperations ||
+        list_length(a->hot->rtable) != 1 || list_length(a->cold->rtable) != 3 ||
+        a->hot->jointree->quals || a->cold->jointree->quals ||
+        list_length(a->cold->jointree->fromlist) != 1 ||
+        !IsA(linitial(a->cold->jointree->fromlist), JoinExpr))
+        return false;
+    join = linitial_node(JoinExpr, a->cold->jointree->fromlist);
+    if (join->jointype != JOIN_INNER || join->quals ||
+        !IsA(join->larg, RangeTblRef) || !IsA(join->rarg, RangeTblRef) ||
+        ((RangeTblRef *) join->larg)->rtindex != 1 ||
+        ((RangeTblRef *) join->rarg)->rtindex != 2)
+        return false;
+    blocks = rt_fetch(1, a->cold->rtable);
+    rows = rt_fetch(2, a->cold->rtable);
+    if (blocks->rtekind != RTE_RELATION || blocks->tablesample ||
+        blocks->securityQuals || rows->rtekind != RTE_FUNCTION ||
+        rows->funcordinality || list_length(rows->functions) != 1)
+        return false;
+    rtf = linitial_node(RangeTblFunction, rows->functions);
+    if (!IsA(rtf->funcexpr, FuncExpr))
+        return false;
+    a->unnest = (FuncExpr *) rtf->funcexpr;
+    if (a->unnest->funcid != F_UNNEST_ANYARRAY ||
+        !IsA(linitial(a->unnest->args), FuncExpr))
+        return false;
+    read = (FuncExpr *) linitial(a->unnest->args);
+    if (list_length(read->args) != 7 ||
+        get_func_namespace(read->funcid) != get_namespace_oid("sensor_compress", true) ||
+        strcmp(get_func_name(read->funcid), "_archive_read") != 0)
+        return false;
+    ext = get_extension_oid("sensor_compress", true);
+    if (!OidIsValid(ext) || getExtensionOfObject(ProcedureRelationId, read->funcid) != ext)
+        return false;
+    /* The archive table has the same layout for new and upgraded archives. */
+    for (i = 0; i < 6; ++i)
+    {
+        static const int attrs[] = {7, 0, 8, 6, 4, 5};
+        Node *arg = list_nth(read->args, i);
+
+        if (i == 1)
+            continue;
+        if (!IsA(arg, Var) || ((Var *) arg)->varno != 1 ||
+            ((Var *) arg)->varattno != attrs[i] || ((Var *) arg)->varlevelsup != 0)
+            return false;
+    }
+    if (!IsA(list_nth(read->args, 6), Const))
+        return false;
+    time = (Const *) list_nth(read->args, 6);
+    if (time->consttype != INT4OID || time->constisnull)
+        return false;
+    a->read = read;
+    a->stats = list_nth(read->args, 2);
+    a->nrows = list_nth(read->args, 3);
+    a->lo = list_nth(read->args, 4);
+    a->hi = list_nth(read->args, 5);
+    a->time_att = DatumGetInt32(time->constvalue);
+    a->rowrel = get_typ_typrelid(get_element_type(read->funcresulttype));
+    if (!OidIsValid(a->rowrel) || a->time_att < 1 ||
+        a->time_att > list_length(a->cold->targetList))
+        return false;
+    i = 0;
+    foreach(cell, a->cold->targetList)
+    {
+        TargetEntry *te = lfirst_node(TargetEntry, cell);
+        Var *v = (Var *) te->expr;
+
+        ++i;
+        if (!IsA(v, Var) || v->varno != 2 || v->varattno != i ||
+            v->varlevelsup || te->resjunk ||
+            (i == a->time_att && v->vartype != a->lo->vartype))
+            return false;
+    }
+    return i == list_length(a->hot->targetList) && i == list_length(a->set->targetList);
+}
+
+static Expr *
+call2(Oid f, Oid type, Expr *x, Expr *y)
+{
+    return (Expr *) makeFuncExpr(f, type, list_make2(x, y), InvalidOid,
+                                 InvalidOid, COERCE_EXPLICIT_CALL);
+}
+
+static Expr *
+int4_const(int32 n)
+{
+    return (Expr *) makeConst(INT4OID, -1, InvalidOid, sizeof(int32),
+                              Int32GetDatum(n), false, true);
+}
+
+static Expr *
+choose(Node *condition, Expr *yes, Expr *no)
+{
+    CaseExpr *c = makeNode(CaseExpr);
+    CaseWhen *w = makeNode(CaseWhen);
+
+    Assert(exprType((Node *) yes) == exprType((Node *) no));
+    w->expr = (Expr *) condition;
+    w->result = yes;
+    w->location = -1;
+    c->args = list_make1(w);
+    c->casetype = exprType((Node *) yes);
+    c->defresult = no;
+    c->location = -1;
+    return (Expr *) c;
+}
+
+static Expr *
+field_name(Archive *a, int att)
+{
+    char *key = get_attname(a->rowrel, att, false);
+
+    return (Expr *) makeConst(TEXTOID, -1, DEFAULT_COLLATION_OID, -1,
+                              CStringGetTextDatum(key), false, false);
+}
+
+static Expr *
+field(Archive *a, int att, enum Field slot, Oid type)
+{
+    CoerceViaIO *cast = makeNode(CoerceViaIO);
+    Expr *array = call2(F_JSONB_OBJECT_FIELD, JSONBOID, (Expr *) copyObject(a->stats),
+                        field_name(a, att));
+
+    cast->arg = call2(F_JSONB_ARRAY_ELEMENT_TEXT, TEXTOID, array, int4_const(slot));
+    cast->resulttype = type;
+    cast->coerceformat = COERCE_EXPLICIT_CAST;
+    cast->location = -1;
+    return (Expr *) cast;
+}
+
+/* Accept exactly the built-in aggregate signatures, never overloads. */
+static bool
+check_aggregate(Archive *a, Aggref *agg)
+{
+    TargetEntry *te;
+    Var *v;
+    bool numeric;
+
+    if (agg->aggdistinct || agg->aggorder || agg->aggfilter ||
+        agg->aggdirectargs || agg->agglevelsup)
+        return false;
+    if (agg->aggfnoid == F_COUNT_)
+        return agg->aggstar;
+    if (list_length(agg->args) != 1)
+        return false;
+    te = linitial_node(TargetEntry, agg->args);
+    if (!IsA(te->expr, Var))
+        return false;
+    v = (Var *) te->expr;
+    if (v->varno != 1 || v->varlevelsup || v->varattno < 1 ||
+        v->varattno > list_length(a->cold->targetList))
+        return false;
+    numeric = v->vartype == INT2OID || v->vartype == INT4OID ||
+              v->vartype == INT8OID || v->vartype == NUMERICOID ||
+              v->vartype == FLOAT4OID || v->vartype == FLOAT8OID;
+    switch (agg->aggfnoid)
+    {
+        case F_COUNT_ANY:
+        case F_MIN_INT2: case F_MIN_INT4: case F_MIN_INT8:
+        case F_MAX_INT2: case F_MAX_INT4: case F_MAX_INT8:
+        case F_MIN_FLOAT4: case F_MIN_FLOAT8: case F_MIN_NUMERIC:
+        case F_MAX_FLOAT4: case F_MAX_FLOAT8: case F_MAX_NUMERIC:
+        case F_MIN_TIMESTAMP: case F_MIN_TIMESTAMPTZ: case F_MIN_DATE:
+        case F_MAX_TIMESTAMP: case F_MAX_TIMESTAMPTZ: case F_MAX_DATE:
+            if (v->varattno == a->time_att)
+                return true;
+            break;
+        case F_SUM_INT2: case F_SUM_INT4: case F_SUM_INT8: case F_SUM_NUMERIC:
+        case F_AVG_INT2: case F_AVG_INT4: case F_AVG_INT8:
+        case F_AVG_FLOAT4: case F_AVG_FLOAT8: case F_AVG_NUMERIC:
+            break;
+        default:
+            return false;
+    }
+    if (!numeric)
+        return false;
+    a->needed = bms_add_member(a->needed, v->varattno);
+    return true;
+}
+
+/* These bounds have a single value for the statement. Never transplant
+ * row Vars, volatile calls, user-defined operators or subqueries into the
+ * archive view, where names and execution multiplicity would differ. */
+static bool
+safe_bound(Node *node)
+{
+    if (IsA(node, Const))
+        return true;
+    if (IsA(node, Param))
+        return ((Param *) node)->paramkind == PARAM_EXTERN;
+    if (IsA(node, SQLValueFunction))
+    {
+        switch (((SQLValueFunction *) node)->op)
+        {
+            case SVFOP_CURRENT_DATE:
+            case SVFOP_CURRENT_TIMESTAMP: case SVFOP_CURRENT_TIMESTAMP_N:
+            case SVFOP_LOCALTIMESTAMP: case SVFOP_LOCALTIMESTAMP_N:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (IsA(node, FuncExpr))
+    {
+        FuncExpr *call = (FuncExpr *) node;
+        Oid f = call->funcid;
+
+        /* A numeric column compared with an integer literal often has a
+         * parser-inserted cast around the literal. Keep the cast intact. */
+        if ((call->funcformat == COERCE_IMPLICIT_CAST ||
+             call->funcformat == COERCE_EXPLICIT_CAST) &&
+            f < FirstNormalObjectId && list_length(call->args) == 1 &&
+            func_volatile(f) == PROVOLATILE_IMMUTABLE)
+            return safe_bound(linitial(call->args));
+        return f == F_NOW || f == F_TRANSACTION_TIMESTAMP || f == F_STATEMENT_TIMESTAMP;
+    }
+    if (IsA(node, OpExpr))
+    {
+        OpExpr *op = (OpExpr *) node;
+
+        if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
+            return false;
+        switch (get_opcode(op->opno))
+        {
+            case F_DATE_PLI: case F_DATE_MII:
+            case F_DATE_PL_INTERVAL: case F_DATE_MI_INTERVAL:
+            case F_TIMESTAMP_PL_INTERVAL: case F_TIMESTAMP_MI_INTERVAL:
+            case F_TIMESTAMPTZ_PL_INTERVAL: case F_TIMESTAMPTZ_MI_INTERVAL:
+                return safe_bound(linitial(op->args)) && safe_bound(lsecond(op->args));
+        }
+    }
+    return false;
+}
+
+static bool
+stat_column(Archive *a, Var *key)
+{
+    if (key->varno != 1 || key->varlevelsup || key->varattno < 1 ||
+        key->varattno > list_length(a->cold->targetList))
+        return false;
+    return key->varattno == a->time_att || key->vartype == INT2OID ||
+        key->vartype == INT4OID || key->vartype == INT8OID ||
+        key->vartype == NUMERICOID || key->vartype == FLOAT4OID ||
+        key->vartype == FLOAT8OID;
+}
+
+static Expr *
+endpoint(Archive *a, Var *v, enum Field f)
+{
+    if (v->varattno == a->time_att)
+        return (Expr *) copyObject(f == LOW ? a->lo : a->hi);
+    return field(a, v->varattno, f, v->vartype);
+}
+
+/* Unknown bounds must keep the block. SQL NULL for a known min/max means
+ * all values are NULL and no strict comparison can produce a matching row. */
+static Node *
+keep_unknown(Archive *a, Var *v, Node *test)
+{
+    Expr *known;
+
+    if (v->varattno == a->time_att)
+        return test;
+    known = call2(F_JSONB_EXISTS, BOOLOID, (Expr *) copyObject(a->stats),
+                  field_name(a, v->varattno));
+    return (Node *) choose((Node *) known, (Expr *) test, (Expr *) makeBoolConst(true, false));
+}
+
+static Node *
+compare_bound(Archive *a, Var *v, enum Field f, Oid op, Node *bound)
+{
+    return (Node *) make_opclause(op, BOOLOID, false, endpoint(a, v, f),
+                                  (Expr *) copyObject(bound), InvalidOid, InvalidOid);
+}
+
+/* Necessary, never sufficient. The original WHERE stays on individual
+ * rows. Prune an AND by any safe term, but an OR needs every alternative. */
+static Node *
+block_filter(Archive *a, Node *qual)
+{
+    OpExpr *op;
+    Var *v;
+    Node *bound, *test;
+    Oid oid, family;
+    int strategy;
+
+    if (!qual)
+        return NULL;
+    if (is_andclause(qual) || is_orclause(qual))
+    {
+        bool any = is_orclause(qual);
+        List *args = NIL;
+        ListCell *cell;
+
+        foreach(cell, ((BoolExpr *) qual)->args)
+        {
+            Node *sub = block_filter(a, lfirst(cell));
+
+            if (sub)
+                args = lappend(args, sub);
+            else if (any)
+                return NULL;
+        }
+        if (!args)
+            return NULL;
+        if (list_length(args) == 1)
+            return linitial(args);
+        return (Node *) (any ? make_orclause(args) : make_andclause(args));
+    }
+    if (IsA(qual, NullTest))
+    {
+        NullTest *nt = (NullTest *) qual;
+        Expr *count;
+
+        if (nt->argisrow || !IsA(nt->arg, Var))
+            return NULL;
+        v = (Var *) nt->arg;
+        if (!stat_column(a, v))
+            return NULL;
+        if (v->varattno == a->time_att)
+            return (Node *) makeBoolConst(nt->nulltesttype == IS_NOT_NULL, false);
+        count = field(a, v->varattno, NVALUES, INT4OID);
+        test = (Node *) (nt->nulltesttype == IS_NULL
+            ? call2(F_INT4LT, BOOLOID, count, (Expr *) copyObject(a->nrows))
+            : call2(F_INT4GT, BOOLOID, count, int4_const(0)));
+        return keep_unknown(a, v, test);
+    }
+    if (!IsA(qual, OpExpr))
+        return NULL;
+    op = (OpExpr *) qual;
+    oid = op->opno;
+    if (oid >= FirstNormalObjectId || list_length(op->args) != 2)
+        return NULL;
+    if (IsA(linitial(op->args), Var))
+    {
+        v = linitial(op->args);
+        bound = lsecond(op->args);
+    }
+    else if (IsA(lsecond(op->args), Var))
+    {
+        v = lsecond(op->args);
+        bound = linitial(op->args);
+        oid = get_commutator(oid);
+    }
+    else
+        return NULL;
+    if (!OidIsValid(oid) || oid >= FirstNormalObjectId ||
+        !stat_column(a, v) || !safe_bound(bound))
+        return NULL;
+    family = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
+    if (!OidIsValid(family))
+        return NULL;
+    strategy = get_op_opfamily_strategy(oid, family);
+    switch (strategy)
+    {
+        case BTLessStrategyNumber: case BTLessEqualStrategyNumber:
+            test = compare_bound(a, v, LOW, oid, bound);
+            break;
+        case BTGreaterStrategyNumber: case BTGreaterEqualStrategyNumber:
+            test = compare_bound(a, v, HIGH, oid, bound);
+            break;
+        case BTEqualStrategyNumber:
+        {
+            Oid ltype, rtype, le, ge;
+
+            op_input_types(oid, &ltype, &rtype);
+            le = get_opfamily_member(family, ltype, rtype, BTLessEqualStrategyNumber);
+            ge = get_opfamily_member(family, ltype, rtype, BTGreaterEqualStrategyNumber);
+            if (!OidIsValid(le) || !OidIsValid(ge) ||
+                le >= FirstNormalObjectId || ge >= FirstNormalObjectId)
+                return NULL;
+            test = make_and_qual(compare_bound(a, v, LOW, le, bound),
+                                 compare_bound(a, v, HIGH, ge, bound));
+            break;
+        }
+        default:
+        {
+            Oid eq = get_negator(oid);
+
+            if (!OidIsValid(eq) || get_op_opfamily_strategy(eq, family) != BTEqualStrategyNumber)
+                return NULL;
+            test = (Node *) make_orclause(list_make2(compare_bound(a, v, LOW, oid, bound),
+                                                      compare_bound(a, v, HIGH, oid, bound)));
+            break;
+        }
+    }
+    return keep_unknown(a, v, test);
+}
+
+/* A lower bound must hold at lo for complete coverage and at hi for any
+ * overlap. An upper bound is the reverse. Preserve the exact SQL operator. */
+static bool
+time_bounds(Archive *a, Node *qual)
+{
+    OpExpr *op, *whole, *overlap;
+    Var *key;
+    Node *bound;
+    int strategy;
+    Oid family;
+    bool lower;
+
+    if (!qual)
+        return true;
+    if (is_andclause(qual))
+    {
+        ListCell *lc;
+
+        foreach(lc, ((BoolExpr *) qual)->args)
+            if (!time_bounds(a, lfirst(lc)))
+                return false;
+        return true;
+    }
+    if (!IsA(qual, OpExpr))
+        return false;
+    op = (OpExpr *) qual;
+    if (list_length(op->args) != 2 || !IsA(linitial(op->args), Var) ||
+        op->opno >= FirstNormalObjectId)
+        return false;
+    key = (Var *) linitial(op->args);
+    bound = lsecond(op->args);
+    if (key->varno != 1 || key->varattno != a->time_att || key->varlevelsup ||
+        !safe_bound(bound))
+        return false;
+    family = lookup_type_cache(key->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
+    if (!OidIsValid(family))
+        return false;
+    strategy = get_op_opfamily_strategy(op->opno, family);
+    lower = strategy == BTGreaterStrategyNumber || strategy == BTGreaterEqualStrategyNumber;
+    if (!lower && strategy != BTLessStrategyNumber && strategy != BTLessEqualStrategyNumber)
+        return false;
+    whole = copyObject(op);
+    overlap = copyObject(op);
+    linitial(whole->args) = copyObject(lower ? a->lo : a->hi);
+    linitial(overlap->args) = copyObject(lower ? a->hi : a->lo);
+    a->whole = make_and_qual(a->whole, (Node *) whole);
+    a->overlap = make_and_qual(a->overlap, (Node *) overlap);
+    return true;
+}
+
+/* Project a partial value from BOTH UNION ALL arms. These slots exist only
+ * in the private tree passed to the native planner, not in the SQL view. */
+static Expr *
+slot(Archive *a, Expr *hot, Expr *cold)
+{
+    int pos = list_length(a->set->targetList) + 1;
+    Oid type = exprType((Node *) hot);
+    char *name = psprintf("__sc_partial_%d", pos);
+    int i;
+
+    Assert(type == exprType((Node *) cold));
+    for (i = 0; i < 2; ++i)
+    {
+        RangeTblEntry *arm = rt_fetch(i+1, a->set->rtable);
+        TargetEntry *te = makeTargetEntry(i == 0 ? hot : cold, pos, name, false);
+
+        arm->subquery->targetList = lappend(arm->subquery->targetList, te);
+        arm->eref->colnames = lappend(arm->eref->colnames, makeString(pstrdup(name)));
+    }
+    a->op->colTypes = lappend_oid(a->op->colTypes, type);
+    a->op->colTypmods = lappend_int(a->op->colTypmods, -1);
+    a->op->colCollations = lappend_oid(a->op->colCollations, InvalidOid);
+    a->set->targetList = lappend(a->set->targetList,
+        makeTargetEntry((Expr *) makeVar(1, pos, type, -1, InvalidOid, 0), pos, name, false));
+    a->view->eref->colnames = lappend(a->view->eref->colnames, makeString(pstrdup(name)));
+    return (Expr *) makeVar(1, pos, type, -1, InvalidOid, 0);
+}
+
+static Expr *
+cast_value(Expr *value, Oid type)
+{
+    return (Expr *) coerce_to_target_type(NULL, (Node *) value, exprType((Node *) value),
+                                          type, -1, COERCION_EXPLICIT,
+                                          COERCE_EXPLICIT_CAST, -1);
+}
+
+static Expr *
+one_row(Query *arm, int att, enum Field f, Oid type)
+{
+    TargetEntry *te;
+    Expr *v;
+
+    if (att == 0)
+        return int4_const(1);
+    te = list_nth_node(TargetEntry, arm->targetList, att - 1);
+    v = copyObject(te->expr);
+    if (f == NVALUES)
+    {
+        NullTest *test = makeNode(NullTest);
+
+        test->arg = v;
+        test->nulltesttype = IS_NULL;
+        test->location = -1;
+        return choose((Node *) test, int4_const(0), int4_const(1));
+    }
+    if (f == TOTAL)
+        return cast_value(v, type);
+    return v;
+}
+
+static Expr *
+partial(Archive *a, int att, enum Field f, Oid type)
+{
+    Expr *block;
+    Expr *hot = one_row(a->hot, att, f, type);
+    Expr *raw = one_row(a->cold, att, f, type);
+
+    if (f == NVALUES && (att == 0 || att == a->time_att))
+        block = (Expr *) copyObject(a->nrows);
+    else if (att == a->time_att && (f == LOW || f == HIGH))
+        block = (Expr *) copyObject(f == LOW ? a->lo : a->hi);
+    else
+        block = field(a, att, f, type);
+    return slot(a, hot, choose(copyObject(a->whole), block, raw));
+}
+
+static Expr *
+aggregate(Aggref *source, Oid fn, Oid type, Expr *value)
+{
+    Aggref *agg = copyObject(source);
+
+    agg->aggfnoid = fn;
+    agg->aggtype = type;
+    agg->aggstar = false;
+    agg->aggtranstype = InvalidOid;
+    agg->aggargtypes = list_make1_oid(exprType((Node *) value));
+    agg->args = list_make1(makeTargetEntry(value, 1, NULL, false));
+    return (Expr *) agg;
+}
+
+static Expr *
+merge_aggregate(Archive *a, Aggref *agg)
+{
+    int att = 0;
+    Oid fn = agg->aggfnoid;
+    Oid type = agg->aggtype;
+    Expr *n;
+    CoalesceExpr *coalesce;
+
+    if (!agg->aggstar)
+        att = ((Var *) linitial_node(TargetEntry, agg->args)->expr)->varattno;
+    switch (fn)
+    {
+        case F_MIN_INT2: case F_MIN_INT4: case F_MIN_INT8:
+        case F_MIN_FLOAT4: case F_MIN_FLOAT8: case F_MIN_NUMERIC:
+        case F_MIN_TIMESTAMP: case F_MIN_TIMESTAMPTZ: case F_MIN_DATE:
+            return aggregate(agg, fn, type, partial(a, att, LOW, type));
+        case F_MAX_INT2: case F_MAX_INT4: case F_MAX_INT8:
+        case F_MAX_FLOAT4: case F_MAX_FLOAT8: case F_MAX_NUMERIC:
+        case F_MAX_TIMESTAMP: case F_MAX_TIMESTAMPTZ: case F_MAX_DATE:
+            return aggregate(agg, fn, type, partial(a, att, HIGH, type));
+        case F_SUM_INT2: case F_SUM_INT4: case F_SUM_INT8: case F_SUM_NUMERIC:
+            /* Preserve bigint output for sum(int2/int4) and numeric for
+             * sum(int8/numeric). No coalesce: SUM(empty) must be NULL. */
+            return cast_value(aggregate(agg, F_SUM_NUMERIC, NUMERICOID,
+                                        partial(a, att, TOTAL, NUMERICOID)), type);
+        default:
+            break;
+    }
+    n = aggregate(agg, F_SUM_INT4, INT8OID, partial(a, att, NVALUES, INT4OID));
+    if (fn == F_COUNT_ || fn == F_COUNT_ANY)
+    {
+        coalesce = makeNode(CoalesceExpr);
+        coalesce->coalescetype = INT8OID;
+        coalesce->args = list_make2(n, cast_value(int4_const(0), INT8OID));
+        coalesce->location = -1;
+        return (Expr *) coalesce;
+    }
+    /* Empty and all-NULL inputs have a NULL numerator. Both division
+     * functions are strict. Always combine sums and counts, not averages. */
+    return call2(type == NUMERICOID ? F_NUMERIC_DIV : F_FLOAT8DIV, type,
+                 aggregate(agg, type == NUMERICOID ? F_SUM_NUMERIC : F_SUM_FLOAT8,
+                           type, partial(a, att, TOTAL, type)),
+                 cast_value(n, type));
+}
+
+static bool
+rewrite_aggregates(Query *q, Archive a)
+{
+    ListCell *lc;
+    ArrayExpr *placeholder;
+    int att = -1;
+
+    /* Two extra slots per AVG is the upper bound. Avoid overwide plans. */
+    if (list_length(a.set->targetList) + 2 * list_length(q->targetList) > MaxTupleAttributeNumber)
+        return false;
+    foreach(lc, q->targetList)
+    {
+        TargetEntry *te = lfirst_node(TargetEntry, lc);
+
+        if (te->resjunk || !IsA(te->expr, Aggref) ||
+            !check_aggregate(&a, (Aggref *) te->expr))
+            return false;
+    }
+    if (!time_bounds(&a, q->jointree->quals))
+        return false;
+
+    a.cold->jointree->quals = a.overlap;
+    /* NULL statistics (pre-upgrade blocks) and absent fields fall back to
+     * decoding. COUNT(*) and time endpoints need only the original header. */
+    while ((att = bms_next_member(a.needed, att)) >= 0)
+        a.whole = make_and_qual(a.whole,
+            (Node *) call2(F_JSONB_EXISTS, BOOLOID, (Expr *) copyObject(a.stats),
+                           field_name(&a, att)));
+    if (a.whole == NULL)
+        a.whole = makeBoolConst(true, false);
+
+    foreach(lc, q->targetList)
+    {
+        TargetEntry *te = lfirst_node(TargetEntry, lc);
+
+        te->expr = merge_aggregate(&a, (Aggref *) te->expr);
+    }
+    if (q->jointree->quals)
+    {
+        /* Keep the original predicate for hot and decoded rows. A covered
+         * block's first time is a witness that also satisfies the predicate. */
+        TargetEntry *te = list_nth_node(TargetEntry, a.cold->targetList, a.time_att - 1);
+
+        te->expr = choose(copyObject(a.whole), (Expr *) copyObject(a.lo), te->expr);
+    }
+    placeholder = makeNode(ArrayExpr);
+    placeholder->array_typeid = a.read->funcresulttype;
+    placeholder->element_typeid = get_element_type(placeholder->array_typeid);
+    placeholder->elements = list_make1(makeNullConst(placeholder->element_typeid,
+                                                     -1, InvalidOid));
+    placeholder->location = -1;
+    linitial(a.unnest->args) = choose(a.whole, (Expr *) placeholder, (Expr *) a.read);
+    return true;
+}
+
+static PlannedStmt *
+archive_planner(Query *parse, const char *text, int options, ParamListInfo params)
+{
+    if (enable_archive_stats && parse->commandType == CMD_SELECT &&
+        (parse->hasAggs || (parse->jointree && parse->jointree->quals)) &&
+        one_source(parse) &&
+        linitial_node(RangeTblEntry, parse->rtable)->rtekind == RTE_SUBQUERY &&
+        linitial_node(RangeTblEntry, parse->rtable)->relkind == RELKIND_VIEW)
+    {
+        Query *candidate = copyObject(parse);
+
+        Archive a = {0};
+
+        if (match_archive(candidate, &a))
+        {
+            if (candidate->hasAggs && simple_select(candidate) &&
+                rewrite_aggregates(candidate, a))
+                parse = candidate;
+            else
+            {
+                Node *filter = block_filter(&a, candidate->jointree->quals);
+
+                if (filter)
+                {
+                    a.cold->jointree->quals = filter;
+                    parse = candidate;
+                }
+            }
+        }
+    }
+    if (previous_planner)
+        return previous_planner(parse, text, options, params);
+    return standard_planner(parse, text, options, params);
+}
+
+PGDLLEXPORT void _PG_init(void);
+
+void
+_PG_init(void)
+{
+    DefineCustomBoolVariable("sensor_compress.enable_archive_stats",
+                             "Use block statistics for archive pruning and simple aggregates.",
+                             NULL, &enable_archive_stats, true, PGC_USERSET,
+                             0, NULL, NULL, NULL);
+    previous_planner = planner_hook;
+    planner_hook = archive_planner;
+}

@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+# Return every result row. Report the final psql timing on stderr in seconds.
+{ printf '\\timing on\n'; cat; printf '\n'; } |
+    sudo -u postgres env LC_ALL=C psql -Xwqt --csv -v ON_ERROR_STOP=1 -d sc_clickbench |
+    awk 'NR>1 { print prev } { prev=$0 }
+         END {
+             if (prev !~ /^Time: [0-9]+[.][0-9]+ ms/) exit 1
+             split(prev, t, " ")
+             printf "%.6f\n", t[2]/1000 > "/dev/stderr"
+         }'

@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build PGXS package, run four regression suites and compare three databases
+      - name: Build PGXS package, run regression and aggregate benchmarks, compare three databases
         id: package
         run: bash ci/check.sh "$GITHUB_RUN_NUMBER" "$RUNNER_TEMP/dist"
       - name: Preserve tested binaries and source
@@ -71,7 +71,7 @@ jobs:
               --notes "PostgreSQL 18 · Debian 13 amd64 · PGXS source · SHA-256
 
           Extension version ${TAG%.*}. Build $GITHUB_RUN_NUMBER from $GITHUB_SHA.
-          [Test run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · [Installation]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/AI_GUIDE.md)" \
+          [Test run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · [Installation]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/1.4/AI_GUIDE.md)" \
               *.deb *.tar.gz SHA256SUMS
           fi
           [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$GITHUB_SHA" ]]
