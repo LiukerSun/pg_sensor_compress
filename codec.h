@@ -27,6 +27,12 @@ sc_integer_type(Oid type)
 }
 
 static inline bool
+sc_text_type(Oid type)
+{
+    return type == TEXTOID || type == VARCHAROID;
+}
+
+static inline bool
 sc_ordered_type(Oid type)
 {
     return sc_integer_type(type) || type == DATEOID ||
