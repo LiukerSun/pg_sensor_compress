@@ -71,7 +71,7 @@ jobs:
               --notes "PostgreSQL 18 · Debian 13 amd64 · PGXS source · SHA-256
 
           Extension version ${TAG%.*}. Build $GITHUB_RUN_NUMBER from $GITHUB_SHA.
-          [Test run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · [Installation]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/AI_GUIDE.md)" \
+          [Test run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID) · [Installation]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/1.4/AI_GUIDE.md)" \
               *.deb *.tar.gz SHA256SUMS
           fi
           [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$GITHUB_SHA" ]]

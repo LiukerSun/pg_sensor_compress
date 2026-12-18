@@ -1,6 +1,6 @@
 # ClickBench 复现手册
 
-[实测报告](../../docs/benchmarks-1.4/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
+[实测报告](../../docs/1.4/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
 ## 本地样本
 
@@ -15,7 +15,7 @@ python3 "$src/benchmarks/clickbench/sample.py"
 
 脚本校验上游 PostgreSQL 建表语句、查询和样本的 SHA-256。它只抓取 gzip 的前 40 MiB 并取前 100,000 行。也可预先把 `create.sql`、`queries.sql` 和 `hits.tsv` 放在工作目录。加 `--prepare` 只准备和校验输入。
 
-脚本创建两个随机命名的库，用普通 PG 和同一份归档的两种设置各跑 43 × 3 次。结果保存在工作目录的 `sample.json`。退出时仅删除此次成功创建的库。中断进程可能留下测试库。检查 `stable`、`off_on_equal`、`plain_on_equal` 和 `stats_plan`。有差异时核对完整分组、并列项和行内容。脚本只在摘要不符、执行失败、优化命中范围异常或优化查询结果不同等情况下中止，普通回退查询的排序差异需要单独核查。
+脚本创建两个随机命名的库，用普通 PG 和同一份归档的两种设置各跑 43 × 3 次。结果保存在工作目录的 `sample.json`。退出时仅删除此次成功创建的库。中断进程可能留下测试库。检查 `stable`、`off_on_equal`、`plain_on_equal` 、`stats_plan` 和 `block_filter`。有差异时核对完整分组、并列项和行内容。脚本只在摘要不符、执行失败、优化命中范围异常或优化查询结果不同等情况下中止，命中预筛选时也会核对开关前后的输出。普通回退查询的排序差异需要单独核查。
 
 ## 专项测试
 
@@ -24,6 +24,7 @@ python3 "$src/benchmarks/clickbench/sample.py"
 ```bash
 psql -Xw -v ON_ERROR_STOP=1 -d sc_stats_bench -c 'CREATE EXTENSION sensor_compress;'
 psql -Xwq --csv -d sc_stats_bench -f "$src/benchmarks/archive_stats.sql"
+psql -Xwq --csv -d sc_stats_bench -f "$src/benchmarks/archive_pruning.sql"
 psql -Xwq --csv -d sc_cost_bench -f "$src/benchmarks/archive_cost.sql"
 ```
 

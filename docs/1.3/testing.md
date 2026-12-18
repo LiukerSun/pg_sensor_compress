@@ -1,6 +1,6 @@
 # 普通表写入与压缩测试流程
 
-[返回首页](../README.md) · [1.4 聚合与 ClickBench](benchmarks-1.4/README.md) · [三库实测报告](benchmarks-1.3/README.md) · [安装与归档手册](AI_GUIDE.md) · [自动发布](release.md)
+[返回首页](../../README.md) · [三库实测报告](benchmarks/README.md) · [安装与归档手册](AI_GUIDE.md) · [自动发布](release.md)
 
 本流程分两层。每次主分支推送和面向主分支的 PR 运行可重复的数据正确性检查。需要决定归档策略或评估性能变化时，另在固定硬件上做三库压测。GitHub 托管运行器的速度不作为发布门槛。
 
@@ -9,7 +9,7 @@
 | 检查 | 通过条件 | 失败时的处理 |
 | --- | --- | --- |
 | 构建与安装 | 用目标 PostgreSQL 的 PGXS 编译，安装打出的包，实际扩展版本符合控制文件 | 核对主版本、架构、Zstandard 和安装目录 |
-| 功能回归 | 五个 SQL 套件均通过，无非预期错误 | 保存 `regression.diffs` 和数据库日志，阻止发布 |
+| 功能回归 | 四个 SQL 套件均通过，无非预期错误 | 保存 `regression.diffs` 和数据库日志，阻止发布 |
 | 三库一致性 | 两档提交全部成功，按主键排序后所有字段与独立生成的期望值一致 | 记录失败组、批量、首个不同的 ID 和 SQLSTATE |
 | 同步压缩 | 本次归档行数等于本次插入行数，原表为空，块数与行数符合预期，再次调用返回 0 | 先查时间列、截止点、未提交事务及积压，不能漏算剩余数据 |
 | 性能结论 | 公布输入、各轮样本数、吞吐与延迟范围、并发方式、是否含提交与后台工作 | 环境不同或样本不足时单独列出，不直接横向推断 |
@@ -29,20 +29,17 @@ bash ci/check.sh 0 "$out"
 
 本地构建号 0 只用于验证。脚本启动临时容器，不接入外部业务库，不映射数据库端口。退出时清除容器。保留指定输出目录中的安装包、源码包和校验清单。
 
-1. [构建脚本](../ci/pg18.sh) 在 Debian 13、PostgreSQL 18 环境安装开发依赖，运行 `make`，将安装树写入暂存目录。用 `dpkg-deb` 生成包并在临时容器内安装。
+1. [构建脚本](../../ci/pg18.sh) 在 Debian 13、PostgreSQL 18 环境安装开发依赖，运行 `make`，将安装树写入暂存目录。用 `dpkg-deb` 生成包并在临时容器内安装。
 2. 用临时数据库集群执行 `make installcheck`，测试输入和预期输出一一对应。
 
 | 套件 | 关注点 | 预期输出 |
 | --- | --- | --- |
-| [sensor_compress](../sql/sensor_compress.sql) | 编解码、特殊浮点和无损读回 | [sensor_compress.out](../expected/sensor_compress.out) |
-| [upgrade](../sql/upgrade.sql) | 旧格式数据升级后可读、重打包与校验 | [upgrade.out](../expected/upgrade.out) |
-| [mqtt](../sql/mqtt.sql) | 消息原文、JSON 字段与二进制内容 | [mqtt.out](../expected/mqtt.out) |
-| [archive](../sql/archive.sql) | 从 1.2 升级、时间边界、空值、迟到行、结构变化和错误输入 | [archive.out](../expected/archive.out) |
-| [archive_stats](../sql/archive_stats.sql) | 1.3 升级、旧块回填、空值、权限、完整块跳过解码和边界回退 | [archive_stats.out](../expected/archive_stats.out) |
+| [sensor_compress](../../sql/sensor_compress.sql) | 编解码、特殊浮点和无损读回 | [sensor_compress.out](../../expected/sensor_compress.out) |
+| [upgrade](../../sql/upgrade.sql) | 旧格式数据升级后可读、重打包与校验 | [upgrade.out](../../expected/upgrade.out) |
+| [mqtt](../../sql/mqtt.sql) | 消息原文、JSON 字段与二进制内容 | [mqtt.out](../../expected/mqtt.out) |
+| [archive](../../sql/archive.sql) | 从 1.2 升级、时间边界、空值、迟到行、结构变化和错误输入 | [archive.out](../../expected/archive.out) |
 
-CI 另外执行[聚合专项测试](../benchmarks/archive_stats.sql)，使用 10,000 行历史数据、500 行热数据和两轮计时，核对计划和结果。性能报告用更大样本单独运行。见[复现手册](../benchmarks/clickbench/README.md)。
-
-3. [对照脚本](../ci/parity.py) 在 MySQL 8.0 和同一 PostgreSQL 集群的两个独立数据库中执行。一个 PG 库验证未启用插件，另一个启用当前扩展。每组各建两张新表，每张插入 200 行。逐行提交和每次 100 行分别产生 200 块和 2 块。
+3. [对照脚本](../../ci/parity.py) 在 MySQL 8.0 和同一 PostgreSQL 集群的两个独立数据库中执行。一个 PG 库验证未启用插件，另一个启用当前扩展。每组各建两张新表，每张插入 200 行。逐行提交和每次 100 行分别产生 200 块和 2 块。
 4. 对三组结果统一时间格式、按主键排序、逐字段比较。每档输出行数和 SHA-256。任何一个进程非零退出都阻止发布。小样本只验证写入协议与无损性。
 
 ## 3. 性能试验准备
@@ -147,4 +144,4 @@ message = f"gateway={id % 1000:04d} sensor reading ok zone={id % 20:02d} seq={se
 5. PG 使用 `pg_total_relation_size`，实时组将原表和块表相加，另记录载荷长度。MySQL 使用独立表空间的 FILE_SIZE 和 ALLOCATED_SIZE。区分预分配、空闲页和压缩载荷。普通 VACUUM 前后分别记录，禁止仅报告压缩载荷的字节数。
 6. 记录环境、命令、提交 SHA、异常、失败率、完整性校验与原始文件摘要。验证结果包可解压复算后停止并清理本次专用实例，复查原服务与磁盘余量。
 
-历史数据、每轮明细、结论和局限见[实测报告](benchmarks-1.3/README.md)。测试中所有时间列、模拟数据和提交策略都应在报告中显式说明。
+历史数据、每轮明细、结论和局限见[实测报告](benchmarks/README.md)。测试中所有时间列、模拟数据和提交策略都应在报告中显式说明。

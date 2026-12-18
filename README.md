@@ -2,7 +2,7 @@
 
 PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的日志和事件表。应用照常用 `INSERT` 写入，近期明细和压缩后的历史数据都留在同一个数据库。
 
-[快速开始](#快速开始) · [AI 安装与配置手册](docs/AI_GUIDE.md) · [使用指南](docs/guide.md) · [正式版下载与安装](docs/release.md) · [测试流程](docs/testing.md) · [1.4 聚合实测](docs/benchmarks-1.4/README.md) · [三库测试报告](docs/benchmarks-1.3/README.md)
+[快速开始](#快速开始) · [按版本查文档](docs/README.md) · [1.4 安装与配置](docs/1.4/AI_GUIDE.md) · [1.4 性能报告](docs/1.4/benchmarks/README.md)
 
 ## 工作原理
 
@@ -16,11 +16,11 @@ PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的
 | `events_sc_blocks` | 存放压缩块、时间范围、行数和数值列统计 |
 | `events_all` | 只读视图，查询原表和全部历史行 |
 
-1.4 为数值列自动生成块统计。加载模块后，已有 `events_all` 上的简单 `COUNT`、`MIN`、`MAX`、`AVG` 查询可跳过整块解压。旧归档需重新绑定并按批回填。见[启用与验证](docs/archive-stats.md)。
+1.4 会根据时间边界和数值列统计，在解压前排除不可能命中的块。加载模块后，已有 `events_all` 上的简单 `COUNT`、`MIN`、`MAX`、`AVG` 查询还能直接合并整块统计。旧归档需重新绑定并按批回填。见[启用与验证](docs/1.4/archive-stats.md)。
 
 ## 快速开始
 
-以下命令在仓库根目录执行，适用于已安装 PostgreSQL 18 的 Debian 系系统。也可以[用 Docker 试用](docs/guide.md#docker-试用)。
+以下命令在仓库根目录执行，适用于已安装 PostgreSQL 18 的 Debian 系系统。也可以[用 Docker 试用](docs/1.4/guide.md#docker-试用)。
 
 ```sh
 sudo apt-get install build-essential postgresql-server-dev-18 libzstd-dev
@@ -29,7 +29,7 @@ make PG_CONFIG="$PG_CONFIG" with_llvm=no
 sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```
 
-连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[升级到 1.4](docs/guide.md#在目标数据库启用)。
+连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[升级到 1.4](docs/1.4/guide.md#在目标数据库启用)。
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS sensor_compress;
@@ -50,7 +50,7 @@ SELECT * FROM events_all ORDER BY recorded_at;              -- 仍可查到 2 �
 ROLLBACK;
 ```
 
-对已有表，由表所有者调用一次 `configure_archive`，传入实际表名和时间列。用现有调度器定时调用 `compress_expired`，默认每次最多处理 10,000 行。详见[配置与调度](docs/guide.md#配置)。
+对已有表，由表所有者调用一次 `configure_archive`，传入实际表名和时间列。用现有调度器定时调用 `compress_expired`，默认每次最多处理 10,000 行。详见[配置与调度](docs/1.4/guide.md#配置)。
 
 ## 使用限制
 
@@ -59,5 +59,5 @@ ROLLBACK;
 
 ## 参考
 
-- [时序读数](docs/guide.md#时序读数) · [MQTT 与原始字节](docs/guide.md#mqtt-与原始字节) · [回归测试](sql/)
-- [1.2 性能测试](docs/benchmarks.md)使用专用导入程序处理 9.78 亿行，相比普通 PostgreSQL 节省 85.17% 的存储空间。该测试未覆盖 1.3 的普通表归档。
+- [时序读数](docs/1.4/guide.md#时序读数) · [MQTT 与原始字节](docs/1.4/guide.md#mqtt-与原始字节) · [回归测试](sql/)
+- [1.2 性能测试](docs/1.2/README.md)使用专用导入程序处理 9.78 亿行，相比普通 PostgreSQL 节省 85.17% 的存储空间。该测试未覆盖 1.3 的普通表归档。
