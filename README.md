@@ -2,7 +2,7 @@
 
 PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的日志和事件表。应用照常用 `INSERT` 写入，近期明细和压缩后的历史数据都留在同一个数据库。
 
-[快速开始](#快速开始) · [1.5 安装、升级和回退](docs/1.5/README.md) · [1.5 实测](docs/1.5/benchmarks/README.md) · [1.4 文档](docs/1.4/README.md)
+[快速开始](#快速开始) · [1.6 开发版安装与升级](docs/1.6/README.md) · [1.6 实测](docs/1.6/benchmarks/README.md) · [1.5 文档](docs/1.5/README.md) · [1.4 文档](docs/1.4/README.md)
 
 ## 工作原理
 
@@ -16,7 +16,7 @@ PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的
 | `events_sc_blocks` | 存放压缩块、时间范围、行数和数值列统计 |
 | `events_all` | 只读视图，查询原表和全部历史行 |
 
-加载模块后，查询可先筛选压缩块、按需读取相关列，并用整块统计加速简单的 `COUNT`、`MIN`、`MAX` 和 `AVG`。PostgreSQL 可并行读取多个块。长连接可选择开启[会话缓存](docs/1.5/README.md#缓存边界和回退)。
+加载模块后，查询可先筛选压缩块，读取过滤列，再还原命中行的其他字段。设备分布稀疏时，可选用[设备索引](docs/1.6/README.md#可选设备索引)跳过无关块。简单的 `COUNT`、`MIN`、`MAX` 和 `AVG` 可使用整块统计。支持并行读取和可选的[会话缓存](docs/1.5/README.md#缓存边界和回退)。
 
 ## 快速开始
 
@@ -29,7 +29,7 @@ make PG_CONFIG="$PG_CONFIG" with_llvm=no
 sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```
 
-连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[升级并重新绑定](docs/1.5/README.md#安装和配置)。
+连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[升级并重新绑定](docs/1.6/README.md#安装与升级)。
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS sensor_compress;
@@ -55,7 +55,7 @@ ROLLBACK;
 
 ## 使用限制
 
-- [10 万行、105 列样本](docs/1.5/benchmarks/README.md)中，3 列查询耗时约为普通 PostgreSQL 的 2 倍，全列约为 9.2 倍。全列扫描和高频写入请先用业务负载验证。
+- [10 万行、105 列样本](docs/1.6/benchmarks/README.md)中，时间条件命中 4.715% 时，3 列和全列查询耗时分别为原生 PG 的 0.46 和 2.43 倍。全匹配时仍需还原所有请求值。
 - 归档成功后，历史行从原表移出。原表的唯一约束、更新和删除仅覆盖剩余行。
 - 仅支持独立普通表。分区表、继承表、启用行级安全的表、被外键引用的表，以及有活动删除触发器或删除规则的表均不支持。
 
