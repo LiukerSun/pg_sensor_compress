@@ -1,5 +1,7 @@
 # 1.4 历史查询预筛选与聚合性能测试
 
+> 本页保存原始实验和当时的计时方式。此后[本地样本脚本](../../../benchmarks/clickbench/README.md)改用独立长连接、一次预热和至少九轮计时。复现本页三轮短连接实验可取 [v1.4.9 的脚本](https://github.com/LiukerSun/pg_sensor_compress/blob/v1.4.9/benchmarks/clickbench/sample.py)。
+
 [首页](../../../README.md) · [复现与投稿准备](../../../benchmarks/clickbench/README.md) · [升级对照](comparison.json) · [开关对照](sample.json) · [聚合与归档计时](aggregate.csv) · [明细解码块数和计时](pruning.csv)
 
 **历史明细能跳过多少块，取决于筛选条件和数据分布。** 在按时间有序的专项实验中，跨边界时间查询只解码 200 块中的 2 块，耗时从 87.642 ms 降至 1.661 ms。只按文本过滤仍需解码 200 块。

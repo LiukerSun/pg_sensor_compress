@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Private, warm ClickBench sample. Never creates a leaderboard result."""
+"""Local PostgreSQL comparisons on pinned ClickBench data. No leaderboard submission."""
+import argparse
+from contextlib import ExitStack, contextmanager
 import csv
 import gzip
 import hashlib
@@ -11,7 +13,7 @@ import platform
 import re
 import secrets
 import subprocess
-import sys
+from statistics import median
 from datetime import datetime, timezone
 
 REV = "c61045f5e18de818d61dc8a867ac223132a6083e"
@@ -45,22 +47,131 @@ def prepare():
             raise ValueError(f"Unexpected SHA-256 for {path}, check pinned inputs")
 
 
+PSQL = ["psql", "-Xwqt", "--csv", "-v", "ON_ERROR_STOP=1", "-d"]
+STATS = "sensor_compress.enable_archive_stats"
+WIDTHS = (1, 3, 10, 105)
+
+
 def psql(db, sql):
-    proc = subprocess.run(["psql", "-Xwqt", "--csv", "-v", "ON_ERROR_STOP=1", "-d", db],
-                          input=(sql + "\n").encode(), stdout=subprocess.PIPE, env=ENV)
-    proc.check_returncode()
-    return proc.stdout.replace(b"\r\n", b"\n")
+    return subprocess.check_output(PSQL + [db], input=(sql + "\n").encode(),
+                                   env=ENV).replace(b"\r\n", b"\n")
 
 
-def timed(db, sql, setup=""):
-    out = psql(db, setup + "\n\\timing on\n" + sql)
+def timed(db, sql):
+    out = psql(db, "\\timing on\n" + sql)
     times = [float(t) for t in TIMER.findall(out)]
     if not times:
         raise ValueError("Missing psql timing")
     return times, TIMER.sub(b"", out).strip()
 
 
-def load(db, archive, previous=False):
+@contextmanager
+def databases(count):
+    with ExitStack() as stack:
+        created = []
+        for _ in range(count):
+            name = "sc_clickbench_" + secrets.token_hex(6)
+            subprocess.run(["createdb", "-w", "-T", "template0", "-E", "UTF8", name],
+                           check=True, env=ENV)
+            stack.callback(subprocess.run, ["dropdb", "-w", name], check=True, env=ENV)
+            created.append(name)
+        yield created
+
+
+class Session:
+    """One psql process per arm. Check the backend after every request outside the timer."""
+
+    def __init__(self, db):
+        self.proc = subprocess.Popen(PSQL + [db], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=ENV)
+        self.pid = None
+        self.marker = ("sc_" + secrets.token_hex(16) + "_").encode()
+
+    def execute(self, sql):
+        check = b"SELECT '" + self.marker + b"' || pg_backend_pid();\n"
+        self.proc.stdin.write(sql.encode() + b"\n" + check)
+        self.proc.stdin.flush()
+        chunks = []
+        while True:
+            line = self.proc.stdout.readline().replace(b"\r\n", b"\n")
+            if not line:
+                raise RuntimeError("psql ended before backend confirmation")
+            if line.startswith(self.marker):
+                pid = int(line[len(self.marker):])
+                if self.pid is not None and self.pid != pid:
+                    raise RuntimeError("PostgreSQL backend changed during measurement")
+                self.pid = pid
+                return b"".join(chunks)
+            chunks.append(line)
+
+    def measure(self, sql):
+        output = self.execute("\\timing on\n" + sql + "\n\\timing off")
+        times = TIMER.findall(output)
+        if len(times) != 1:
+            raise ValueError("Expected a single timed statement")
+        return float(times[0]), TIMER.sub(b"", output)
+
+    def close(self):
+        with self.proc:
+            self.proc.communicate()
+
+
+def literal(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def install(db, directory, expected):
+    setup = ""
+    if directory:
+        root = Path(directory).resolve(strict=True)
+        if not (root / "extension" / "sensor_compress.control").is_file():
+            raise ValueError("Expected BASE/extension/sensor_compress.control")
+        setup = f"SET extension_control_path = {literal(root.as_posix())};\n"
+    version = " VERSION " + literal(expected) if expected else ""
+    psql(db, setup + f"CREATE EXTENSION sensor_compress{version};")
+    actual = psql(db, "SELECT extversion FROM pg_extension WHERE extname='sensor_compress';").decode().strip()
+    if not actual or (expected and actual != expected):
+        raise ValueError(f"Unexpected extension version: {actual}")
+    output = psql(db, """SELECT DISTINCT probin FROM pg_proc
+        WHERE pronamespace='sensor_compress'::regnamespace AND probin IS NOT NULL;""")
+    libraries = list(csv.reader(io.StringIO(output.decode())))
+    if len(libraries) != 1 or len(libraries[0]) != 1:
+        raise ValueError("Expected exactly one sensor_compress module")
+    module = libraries[0][0]
+    info = {"version": actual, "module": module}
+    if directory:
+        target = root / "extension" / "sensor_compress"
+        if module != target.as_posix():
+            raise ValueError("Isolated builds must use their own absolute module_pathname")
+        files = [target.with_suffix(s) for s in (".so", ".dll", ".dylib")]
+        binaries = [path for path in files if path.is_file()]
+        if len(binaries) != 1:
+            raise ValueError("Expected one module file in the isolated build directory")
+        info["module_sha256"] = hashlib.sha256(binaries[0].read_bytes()).hexdigest()
+    return info
+
+
+def connect(stack, db, info=None, switch=None, enabled=True):
+    session = Session(db)
+    stack.callback(session.close)
+    session.execute("SET TIME ZONE 'UTC';")
+    if info is None:
+        if session.execute("SELECT 1 FROM pg_extension WHERE extname='sensor_compress';"):
+            raise ValueError("Plain PG must not have sensor_compress installed")
+    else:
+        session.execute(f"LOAD {literal(info['module'])};")
+        if switch:
+            if not re.fullmatch(r"sensor_compress\.[a-z][a-z0-9_]*", switch):
+                raise ValueError("Expected an extension boolean setting")
+            kind = session.execute(f"SELECT vartype FROM pg_settings WHERE name={literal(switch)};")
+            if kind.strip() != b"bool":
+                raise ValueError(f"Missing registered boolean setting: {switch}")
+            state = "on" if enabled else "off"
+            if session.execute(f"SET {switch}={state}; SHOW {switch};").strip().decode() != state:
+                raise ValueError(f"Cannot set {switch}")
+    return session
+
+
+def load(db, archive, directory=None, version=None):
     psql(db, r"\i create.sql")
     times, _ = timed(db, r"""BEGIN;
 TRUNCATE hits;
@@ -69,16 +180,7 @@ COMMIT;
 VACUUM ANALYZE hits;""")
     info = {"load_ms": round(sum(times), 3)}
     if archive:
-        if previous:
-            psql(db, r"""\getenv baseline SC_BASELINE_DIR
-SET extension_control_path = :'baseline';
-CREATE EXTENSION sensor_compress VERSION '1.3';""")
-        else:
-            psql(db, "CREATE EXTENSION sensor_compress;")
-        version = psql(db, "SELECT extversion FROM pg_extension WHERE extname='sensor_compress';")
-        if version.strip() != (b"1.3" if previous else b"1.4"):
-            raise ValueError("Unexpected extension version")
-        info["version"] = version.decode().strip()
+        info.update(install(db, directory, version))
         times, count = timed(db, """CALL sensor_compress.configure_archive('hits','eventdate',0,86400);
 SELECT sensor_compress.compress_expired('hits',100000);
 VACUUM (FULL, ANALYZE) hits;
@@ -86,11 +188,14 @@ VACUUM ANALYZE hits_sc_blocks;""")
         if int(count) != ROWS:
             raise ValueError("Archive incomplete")
         info.update(archive_ms=times[1], archive_with_setup_and_vacuum_ms=round(sum(times), 3))
-        stats_size = "0" if previous else "sum(pg_column_size(column_stats))"
-        fields = psql(db, f"""SELECT count(*), {stats_size},
+        stats = psql(db, """SELECT 1 FROM pg_attribute WHERE attrelid='hits_sc_blocks'::regclass
+                            AND attname='column_stats' AND NOT attisdropped;""")
+        size = "coalesce(sum(pg_column_size(column_stats)),0)" if stats else "0"
+        fields = psql(db, f"""SELECT count(*), {size},
             pg_total_relation_size('hits_sc_blocks') FROM hits_sc_blocks;""")
         info["blocks"], info["metadata_bytes"], info["block_table_bytes"] = map(int, fields.split(b","))
     info["heap_table_bytes"] = int(psql(db, "SELECT pg_total_relation_size('hits');"))
+    info["total_bytes"] = info["heap_table_bytes"] + info.get("block_table_bytes", 0)
     return info
 
 
@@ -101,29 +206,116 @@ def fingerprint(db, table):
     return hashlib.sha256(rows).hexdigest()
 
 
-def profile_decoder(db):
-    # Timings are cumulative stages. All probes use the same 1.4 payloads.
+def profile_decoder(session, rounds):
+    # Only for builds with the legacy row-array payload. These are cumulative probes.
     probes = {
         "unpack": "SELECT sum(octet_length(sensor_compress.decompress_bytes(payload))) FROM hits_sc_blocks;",
         "restore": """SELECT sum(cardinality(sensor_compress._archive_decode(
             payload, ARRAY[]::hits_sc_row[]))) FROM hits_sc_blocks;""",
         "scan": "SELECT count(*) FROM hits_all;",
     }
-    setup = "LOAD 'sensor_compress'; SET sensor_compress.enable_archive_stats=off;"
     results = {k: [] for k in probes}
-    for i in range(10):
-        keys = list(probes)
-        first = i % len(keys)
-        for k in keys[first:] + keys[:first]:
-            elapsed, output = timed(db, probes[k], setup)
-            if k != "unpack" and int(output) != ROWS:
+    for i in range(rounds + 1):
+        for key in rotated(probes, i):
+            elapsed, output = session.measure(probes[key])
+            if key != "unpack" and int(output) != ROWS:
                 raise ValueError("Decoder probe count mismatch")
             if i:
-                results[k].append(elapsed[0])
+                results[key].append(elapsed)
     return results
 
 
-def run(report, plain, archive, previous=None):
+def rotated(configs, offset):
+    keys = list(configs)
+    first = offset % len(keys)
+    return keys[first:] + keys[:first]
+
+
+def query_trial(index, sessions, statements, rounds):
+    result = {"id": index, "first_ms": {}, "median_ms": {}, "result_rows": {}, "result_bytes": {}}
+    hashes = {k: [] for k in sessions}
+    for mode in sessions:
+        result[mode] = []
+    for trial in range(rounds + 1):
+        for mode in rotated(sessions, index - 1 + trial):
+            elapsed, output = sessions[mode].measure(statements[mode])
+            hashes[mode].append(hashlib.sha256(output).hexdigest())
+            if trial == 0:
+                result["first_ms"][mode] = elapsed
+                result["result_rows"][mode] = sum(1 for _ in csv.reader(io.StringIO(output.decode())))
+                result["result_bytes"][mode] = len(output)
+            else:
+                result[mode].append(elapsed)
+    result["stable"] = all(len(set(seq)) == 1 for seq in hashes.values())
+    result["result_sha256"] = {k: seq[0] for k, seq in hashes.items()}
+    for mode in sessions:
+        result["median_ms"][mode] = median(result[mode])
+        if mode != "on":
+            result[mode + "_on_equal"] = hashes[mode] == hashes["on"]
+    plain = result["median_ms"]["plain"]
+    result["on_over_plain"] = result["median_ms"]["on"] / plain if plain else None
+    return result
+
+
+def projections():
+    # Include filter and order keys in each projection. No LIMIT or aggregate shortcut.
+    names = ["EventTime", "UserID", "WatchID", "RegionID", "CounterID",
+             "IsRefresh", "ClientIP", "OS", "UserAgent", "ResolutionWidth"]
+    for width in WIDTHS:
+        cols = ", ".join(names[:width]) if width < 105 else "*"
+        order = "EventTime" if width == 1 else "EventTime, UserID, WatchID"
+        yield (f"SELECT {cols} FROM hits WHERE EventTime >= '2013-07-15 00:00:00' "
+               f"AND EventTime < '2013-07-15 01:00:00' ORDER BY {order};")
+
+
+def benchmark(report, sessions, lines, rounds, reference):
+    report["backend_pids"] = {k: session.pid for k, session in sessions.items()}
+    if len(set(report["backend_pids"].values())) != len(sessions):
+        raise ValueError("The comparison arms must have independent sessions")
+    for i, original in enumerate(lines, 1):
+        archived = original.replace(" FROM hits", " FROM hits_all")
+        if archived == original:
+            raise ValueError(f"Check relation in query {i}")
+        statements = {k: original if k == "plain" else archived for k in sessions}
+        q = query_trial(i, sessions, statements, rounds)
+        if report["suite"] == "projections":
+            q.update(width=WIDTHS[i - 1], sql=original)
+            if (not q["stable"] or not q["plain_on_equal"] or not q[reference + "_on_equal"]
+                    or not q["result_rows"]["plain"]):
+                raise ValueError(f"Expected matching nonempty projections at width {q['width']}")
+            # Run after the timed trials. Buffer counters alone cannot prove which
+            # compressed column ranges were read, decompressed or converted to Datum.
+            q["buffer_plans"] = {}
+            for mode, session in sessions.items():
+                output = session.execute("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) "
+                                         + statements[mode])
+                field, = next(csv.reader(io.StringIO(output.decode())))
+                q["buffer_plans"][mode] = json.loads(field)[0]
+        plan = sessions["on"].execute("EXPLAIN (VERBOSE,COSTS OFF) " + archived)
+        q["plan"] = plan.decode().splitlines()
+        q["stats_plan"] = b"__sc_partial_" in plan
+        q["block_filter"] = any(
+            (b"Filter:" in line or b"Index Cond:" in line) and
+            any(name in line for name in (b"b.first_time", b"b.last_time", b"b.column_stats"))
+            for line in plan.splitlines()
+        )
+        same = q[reference + "_on_equal"]
+        report["queries"].append(q)
+        print(i, q["stats_plan"], same, q["median_ms"], flush=True)
+        if q["block_filter"] and not same:
+            raise ValueError(f"Pruning changed query output at Q{i}")
+        if q["stats_plan"] and not (q["stable"] and same and q["plain_on_equal"]):
+            raise ValueError(f"Aggregate result mismatch at Q{i}")
+    fast = {q["id"] for q in report["queries"] if q["stats_plan"]}
+    if report["suite"] == "clickbench" and report["toggle"] == STATS and not {1, 3, 4, 7}.issubset(fast):
+        raise ValueError("Expected aggregate fast paths missing")
+    report["final_backend_pids"] = {k: session.pid for k, session in sessions.items()}
+    report["total_median_ms"] = {
+        mode: sum(q["median_ms"][mode] for q in report["queries"]) for mode in sessions
+    }
+
+
+def run(report, args, plain, archive, previous=None):
     report["postgres"] = psql(plain, "SELECT version();").decode().strip()
     report["settings"] = dict(csv.reader(io.StringIO(psql(plain, """SELECT name,setting
         FROM pg_settings WHERE name IN ('shared_buffers','work_mem','max_parallel_workers_per_gather',
@@ -131,100 +323,73 @@ def run(report, plain, archive, previous=None):
         ORDER BY name;""").decode())))
     report["plain"] = load(plain, False)
     report["dates"] = psql(plain, "SELECT min(eventdate),max(eventdate) FROM hits;").decode().strip()
-    report["archive"] = load(archive, True)
+    report["archive"] = load(archive, True, args.candidate_dir, args.candidate_version)
+    report["space_saved"] = 1 - report["archive"]["total_bytes"] / report["plain"]["total_bytes"]
     report["row_digest"] = fingerprint(plain, "hits")
     if fingerprint(archive, "hits_all") != report["row_digest"]:
         raise ValueError("Full row multiset mismatch")
-    reference = "off"
     if previous:
-        reference = "previous"
-        report[reference] = load(previous, True, previous=True)
+        report["previous"] = load(previous, True, args.compare, args.baseline_version)
         if fingerprint(previous, "hits_all") != report["row_digest"]:
             raise ValueError("Baseline row multiset mismatch")
-        # Preload the actual baseline module before starting each timer.
-        module = psql(previous, """SELECT DISTINCT probin FROM pg_proc
-            WHERE pronamespace='sensor_compress'::regnamespace AND probin IS NOT NULL;""")
-        libraries = list(csv.reader(io.StringIO(module.decode())))
-        expected = (Path(ENV["SC_BASELINE_DIR"]) / "extension" / "sensor_compress").as_posix()
-        if libraries != [[expected]]:
-            raise ValueError("Baseline must use its own absolute module_pathname")
-        ENV["SC_BASELINE_MODULE"] = expected
+        if report["previous"]["module"] == report["archive"]["module"]:
+            raise ValueError("The two builds must load separate modules")
+        report["previous_space_saved"] = 1 - report["previous"]["total_bytes"] / report["plain"]["total_bytes"]
     lines = Path("queries.sql").read_text(encoding="utf-8").splitlines()
     if len(lines) != 43:
         raise ValueError("Expected all 43 queries")
-    for i, original in enumerate(lines, 1):
-        archived = original.replace(" FROM hits", " FROM hits_all")
-        if archived == original:
-            raise ValueError(f"Check relation in query {i}")
-        configs = {
-            "plain": (plain, "", original),
-            reference: ((previous, "\\getenv lib SC_BASELINE_MODULE\nLOAD :'lib';", archived)
-                        if previous else
-                        (archive, "LOAD 'sensor_compress'; SET sensor_compress.enable_archive_stats=off;", archived)),
-            "on": (archive, "LOAD 'sensor_compress'; SET sensor_compress.enable_archive_stats=on;", archived),
-        }
-        # Rotate treatment order per query. No server restart or cache eviction.
-        modes = list(configs)
-        begin = (i - 1) % len(modes)
-        q = {"id": i}
-        hashes = {}
-        for mode in modes[begin:] + modes[:begin]:
-            db, setup, sql = configs[mode]
-            times, hashes[mode] = [], []
-            for _ in range(3):
-                elapsed, result = timed(db, sql, setup)
-                if len(elapsed) != 1:
-                    raise ValueError(f"Bad query timing at Q{i}")
-                times.append(elapsed[0])
-                hashes[mode].append(hashlib.sha256(result).digest())
-            q[mode] = times
-        plan = psql(archive, configs["on"][1] + "\nEXPLAIN (VERBOSE,COSTS OFF) " + archived)
-        q["stats_plan"] = b"__sc_partial_" in plan
-        q["block_filter"] = any(
-            (b"Filter:" in line or b"Index Cond:" in line) and
-            any(name in line for name in (b"b.first_time", b"b.last_time", b"b.column_stats"))
-            for line in plan.splitlines()
-        )
-        q["stable"] = all(len(set(seq)) == 1 for seq in hashes.values())
-        same = hashes[reference] == hashes["on"]
-        q[reference + "_on_equal"] = same
-        q["plain_on_equal"] = hashes["plain"] == hashes["on"]
-        report["queries"].append(q)
-        print(i, q["stats_plan"], same, q["on"], flush=True)
-        if q["block_filter"] and not same:
-            raise ValueError(f"Pruning changed query output at Q{i}")
-        if q["stats_plan"] and not (q["stable"] and same and q["plain_on_equal"]):
-            raise ValueError(f"Aggregate result mismatch at Q{i}")
-    if [q["id"] for q in report["queries"] if q["stats_plan"]] != [1, 3, 4, 7]:
-        raise ValueError("Unexpected fast path coverage")
-    if previous:
-        report["decoder_ms"] = profile_decoder(archive)
+    if args.suite == "projections":
+        lines = list(projections())
+    with ExitStack() as stack:
+        sessions = {"plain": connect(stack, plain)}
+        if previous:
+            sessions["previous"] = connect(stack, previous, report["previous"])
+        else:
+            sessions["off"] = connect(stack, archive, report["archive"], report["toggle"], False)
+        sessions["on"] = connect(stack, archive, report["archive"], report["toggle"])
+        benchmark(report, sessions, lines, args.rounds, "previous" if previous else "off")
+    if args.profile_decoder:
+        with ExitStack() as stack:
+            probe = connect(stack, archive, report["archive"], STATS, False)
+            report["decoder_ms"] = profile_decoder(probe, args.rounds)
+
+
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", action="store_true")
+    mode.add_argument("--compare", metavar="BASELINE_DIR", type=Path)
+    mode.add_argument("--toggle", metavar="GUC", help="compare off/on for a registered boolean setting")
+    parser.add_argument("--candidate-dir", type=Path, help="isolated build root, default: installed module")
+    parser.add_argument("--candidate-version", help="SQL extension version, default: control file")
+    parser.add_argument("--baseline-version", help="SQL extension version under --compare")
+    parser.add_argument("--rounds", type=int, default=9, help="measured rounds per query, minimum 9")
+    parser.add_argument("--suite", choices=("clickbench", "projections"), default="clickbench")
+    parser.add_argument("--profile-decoder", action="store_true", help="probe legacy row-array payloads")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    if args.rounds < 9:
+        parser.error("--rounds must be at least 9")
+    if args.baseline_version and not args.compare:
+        parser.error("--baseline-version requires --compare")
+    return args
 
 
 def main():
+    args = arguments()
     prepare()
-    if sys.argv[1:] == ["--prepare"]:
+    if args.prepare:
         return
-    compare = len(sys.argv) == 3 and sys.argv[1] == "--compare"
-    if compare:
-        ENV["SC_BASELINE_DIR"] = Path(sys.argv[2]).resolve(strict=True).as_posix()
-    elif sys.argv[1:]:
-        raise SystemExit("Usage: sample.py [--prepare | --compare BASELINE_DIR]")
+    default = "comparison.json" if args.compare else "sample.json"
+    output = args.output or Path("projections.json" if args.suite == "projections" else default)
     report = {"utc_start": datetime.now(timezone.utc).isoformat(), "revision": REV,
               "os": platform.platform(), "rows": ROWS, "input_sha256": HASHES["hits.tsv"],
-              "unit": "ms", "queries": []}
-    created = []
-    try:
-        for _ in range(3 if compare else 2):
-            db = "sc_clickbench_" + secrets.token_hex(6)
-            subprocess.run(["createdb", "-w", "-T", "template0", "-E", "UTF8", db], check=True, env=ENV)
-            created.append(db)
-        run(report, *created)
+              "unit": "ms", "queries": [], "rounds": args.rounds, "warmup": 1, "suite": args.suite,
+              "toggle": None if args.compare else (args.toggle or STATS)}
+    with databases(3 if args.compare else 2) as created:
+        run(report, args, *created)
         report["utc_end"] = datetime.now(timezone.utc).isoformat()
-        Path("comparison.json" if compare else "sample.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    finally:
-        for db in created:
-            subprocess.run(["dropdb", "-w", db], check=True, env=ENV)
+        output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

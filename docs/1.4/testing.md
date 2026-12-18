@@ -68,6 +68,8 @@ cmp "$out/performance.md" "$out/replayed.md"
 
 ## 3. 性能试验准备
 
+保留下面的三库对照，另外执行[全年传感器业务负载](../../benchmarks/sensors.md)和[长连接宽表基准](../../benchmarks/clickbench/README.md)。两项专项均先预热再测至少 9 轮。区分单设备、分组、并发、少列与全列读取。按[产品目标](https://github.com/LiukerSun/pg_sensor_compress/issues/4)分别报告相对原生 PG 和旧版插件的结果，不修改已发布历史样本的计量口径。
+
 ### 3.1 记录环境并隔离
 
 - 记录 Git 完整提交号、操作系统、内核、CPU 和线程拓扑、内存、磁盘与文件系统、可用空间、测试前后的主机负载。关闭无关测试客户端，不在业务库执行初始化或清表。

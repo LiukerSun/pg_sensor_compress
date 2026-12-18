@@ -4,34 +4,55 @@
 
 ## 本地样本
 
-需要 Python 3.9+、curl、PostgreSQL 18 客户端和装好 1.4 文件的独立测试实例。使用 PGHOST、PGPORT、PGUSER 和受保护的 PGPASSFILE 连接。角色需能创建数据库、安装扩展并 LOAD 模块。用空目录保存输入，避免将原始数据放进仓库。
+需要 Python 3.9+、curl、PostgreSQL 18 客户端及独立测试实例。用 `PGHOST`、`PGPORT`、`PGUSER` 和受保护的 `PGPASSFILE` 连接。角色需能创建数据库、安装扩展并 LOAD 模块。使用直连或会话级连接池。脚本会新建随机命名的临时库，退出时只删除本次成功创建的库。强制杀进程后要检查残留库。
 
 ```bash
 src=$(git rev-parse --show-toplevel)
 work=$(mktemp -d)
 cd "$work"
-python3 "$src/benchmarks/clickbench/sample.py"
+sample="$src/benchmarks/clickbench/sample.py"
+python3 "$sample" --prepare
+python3 "$sample" --rounds 9 --output sample.json
+python3 "$sample" --suite projections --output projections.json
 ```
 
-脚本校验上游 PostgreSQL 建表语句、查询和样本的 SHA-256。它只抓取 gzip 的前 40 MiB 并取前 100,000 行。也可预先把 `create.sql`、`queries.sql` 和 `hits.tsv` 放在工作目录。加 `--prepare` 只准备和校验输入。
+脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。传感器场景另见[传感器测试](../sensors.md)。
 
-脚本创建两个随机命名的库，用普通 PG 和同一份归档的两种设置各跑 43 × 3 次。结果保存在工作目录的 `sample.json`。退出时仅删除此次成功创建的库。中断进程可能留下测试库。检查 `stable`、`off_on_equal`、`plain_on_equal` 、`stats_plan` 和 `block_filter`。有差异时核对完整分组、并列项和行内容。脚本只在摘要不符、执行失败、优化命中范围异常或优化查询结果不同等情况下中止，命中预筛选时也会核对开关前后的输出。普通回退查询的排序差异需要单独核查。
+### 长连接与结果口径
+
+- 默认对照为未安装扩展的 `plain` 和同一份归档上关闭、开启统计的 `off`、`on`。每组独占一个持久的 psql 进程，先 LOAD、SET，再开始计时。每次请求后在计时区间外核实后端 PID。切换后端或进程异常会中止测试。
+- 每条查询每组先记录一次 `first_ms`，再轮换各组执行次序，至少计时 9 轮。一次完整运行计时 43 × 3 × 9 = 1,161 次，另有 129 次首次访问。首访可能命中先前查询或导入留下的缓存。磁盘冷读需要独立实验。
+- 计时从 psql 提交 SQL 到接收结果，排除连接、设置、结果摘要、PID 检查及执行计划。每条查询看 `median_ms` 与 `on_over_plain`，合计看 `total_median_ms`。输出的 `result_bytes` 是客户端 CSV 大小。空间节省按回收空间后原表与块表的关系总大小计算，含各自索引及 TOAST。扩展今后新增存储关系时须纳入计算。
+- 逐行核对三组完整行多重集摘要。检查 `stable`、`plain_on_equal`、`off_on_equal` 或 `previous_on_equal`。命中优化时核对结果。普通查询的并列排序与 LIMIT 可能改变返回次序或成员，需复核完整分组。保留历史报告原有的三轮、新连接口径，不能与这批数字直接拼接。
+- `--suite projections` 固定同一小时，读取 1、3、10、105 列，过滤和排序所需的列计入宽度。三组必须返回非空且一致的完整结果。输出 `buffer_plans` 供复查。BUFFERS、耗时、CSV 字节均不能单独证明按列物理读取。[验收要求](https://github.com/LiukerSun/pg_sensor_compress/issues/5)还需目标数据段请求、TOAST、实际 I/O、解压和类型还原的独立证据。
+
+### 缓存开关对照
+
+`--toggle` 可指定模块实际注册的布尔 GUC。先在加载被测模块的会话查看 `pg_settings`。每个开关值使用独立连接，按相同 SQL 在各自会话中预热和重复测量。`--toggle` 和 `--compare` 互斥。1.4 只有归档统计开关，下面示例用于验证会话和分组逻辑。
+
+```bash
+python3 "$sample" --toggle sensor_compress.enable_archive_stats --output stats-switch.json
+```
+
+插件解码缓存实现后，用实际开关替换示例参数，另采集该连接的命中、缺失、淘汰和复用字节增量。未知开关会报错。重复访问变快不能直接换算为缓存命中率。
 
 ## 核对升级影响
 
-默认模式在同一个 1.4 归档上切换优化。另一个问题是从已发布版本升级到当前代码后，实际查询耗时变化多大。使用 `--compare` 在第三个临时库加载单独编译的基线模块。三组分别为普通 PG、旧版归档和默认开启统计的 1.4 归档。数据前缀、查询、轮换顺序和完整性检查沿用上面的流程。
+`--compare BASELINE_DIR` 使用第三个库并加载独立编译的基线模块，输出 `comparison.json`。三组为普通 PG、基线 `previous` 和候选 `on`。两份构建各自使用模块默认配置。候选默认使用服务器已安装的模块，也可指定 `--candidate-dir`。两个版本的 SQL 文件与动态库应当匹配，编译选项应相同。
 
-以下命令用于 PostgreSQL 18 独立测试实例，源码历史中须能读取已发布提交。基线目录只在此次建库时使用，无需替换服务器已安装的模块。使用本机受信任且 PostgreSQL 服务账户能读取的目录。编译参数应与被测的 1.4 一致。这里按本次开发构建使用 `-g -Og`。
+不传版本号时，按各构建控制文件选择 SQL 版本。可用 `--baseline-version` 和 `--candidate-version` 指定对应的 SQL 版本。Git 发布标签和 SQL 版本分开记录，例如 `v1.4.9` 的 SQL 扩展版本是 `1.4`。只指定 SQL 版本不能切换动态库。
+
+以下示例在本机为两个 Git 提交构建独立模块，使用完整检出和 PostgreSQL 18 开发包。使用受信任、服务账户可读取的路径，避免覆盖已安装的文件。
 
 ```bash
 set -euo pipefail
-base="$work/baseline"
-mkdir -p "$base/extension"
-git -C "$src" archive d109c424338838343b647691aedf3364f553d930 \
-  Makefile '*.c' '*.h' sensor_compress.control 'sensor_compress--*.sql' |
-  tar -xf - -C "$base/extension"
-make -C "$base/extension" PG_CONFIG=pg_config with_llvm=no PG_CFLAGS="-g -Og" -j3
-python3 - "$base" <<'PY'
+build_archive_module() {
+    local ref=$1 dir=$2
+    mkdir -p "$dir/extension"
+    git -C "$src" archive "$ref" Makefile '*.c' '*.h' sensor_compress.control 'sensor_compress--*.sql' |
+        tar -xf - -C "$dir/extension"
+    make -C "$dir/extension" PG_CONFIG=pg_config with_llvm=no PG_CFLAGS="-g -Og" -j3
+    python3 - "$dir" <<'PY'
 from pathlib import Path
 import sys
 directory = Path(sys.argv[1]).resolve() / "extension"
@@ -39,13 +60,14 @@ control = directory / "sensor_compress.control"
 control.write_text(control.read_text().replace("$libdir/sensor_compress",
                    (directory / "sensor_compress").as_posix()))
 PY
-cd "$work"
-python3 "$src/benchmarks/clickbench/sample.py" --compare "$base"
+}
+build_archive_module v1.3.3 "$work/baseline"
+build_archive_module v1.4.9 "$work/candidate"
+python3 "$sample" --compare "$work/baseline" --candidate-dir "$work/candidate" \
+    --rounds 9 --output comparison.json
 ```
 
-脚本在单独连接设置 `extension_control_path`，核对扩展版本及 C 函数的模块路径。输出 `comparison.json`，其中 `plain`、`previous`、`on` 为三个组的计时，`previous_on_equal` 记录两个版本输出是否逐次一致。每个查询取三轮的中位数，最后对 43 个中位数求和。
-
-计时结束后额外运行三条诊断 SQL，检查仅解压字节、继续还原复合行数组、继续逐行计数的累计耗时。各自预热一次并轮换执行九次，明细在 `decoder_ms`。这些探针与 43 条查询分开统计。
+脚本只在创建扩展的连接设置 `extension_control_path`。记录实际 `extversion` 和 C 函数的 `probin`，并校验独立目录中的模块绝对路径和 SHA-256。可对同一 SQL 版本的不同模块做比较。仅在候选构建使用旧式行数组载荷时加 `--profile-decoder`，单独预热并测量解压字节、还原数组、逐行计数三条累计耗时，结果在 `decoder_ms`。
 
 ## 专项测试
 
