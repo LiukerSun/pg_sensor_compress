@@ -1,4 +1,4 @@
-\echo Use "ALTER EXTENSION sensor_compress UPDATE TO '1.7'" to load this file. \quit
+\echo Use "ALTER EXTENSION sensor_compress UPDATE TO '1.6.1'" to load this file. \quit
 
 -- Keep the 1.6 metadata layout. Integer IDs remain exact. UTF8 text
 -- identifiers use stable 64-bit fingerprints, always rechecked by SQL.

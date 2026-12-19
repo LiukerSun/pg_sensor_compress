@@ -1,5 +1,6 @@
 """Local unit checks for the benchmark protocol. No Docker or network required."""
 from contextlib import ExitStack, redirect_stderr
+import gzip
 import io
 from pathlib import Path
 import sys
@@ -13,6 +14,24 @@ import sensor_workload
 
 
 class SampleTest(unittest.TestCase):
+    def test_hits_download_limits_ignored_range(self):
+        prefix = gzip.compress(b"one\ntwo\nthree\n")
+        with patch.object(sample.subprocess, "Popen") as start, \
+                patch.object(sample, "ROWS", 2), patch.object(sample, "PREFIX_BYTES", len(prefix)):
+            process = start.return_value.__enter__.return_value
+            process.stdout.read.side_effect = io.BytesIO(prefix + b"extra").read
+            process.returncode = 23  # curl reports a write error when the pipe closes
+            self.assertEqual(sample.fetch_hits(), b"one\ntwo\n")
+            process.stdout.read.assert_called_once_with(len(prefix))
+
+    def test_bad_download_not_saved(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(sample, "HASHES", {str(Path(temp) / "queries.sql"): "wrong"}), \
+                patch.object(sample.subprocess, "check_output", return_value=b"unexpected"):
+            with self.assertRaisesRegex(ValueError, "Unexpected SHA-256"):
+                sample.prepare()
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
     def test_arguments(self):
         self.assertEqual(sample.arguments([]).rounds, 9)
         args = sample.arguments(["--rounds", "11", "--candidate-version", "2.2",

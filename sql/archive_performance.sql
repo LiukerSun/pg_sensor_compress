@@ -13,7 +13,7 @@ INSERT INTO d SELECT i,CASE WHEN i<10 THEN '仪表甲' WHEN i<20 THEN '' WHEN i<
 CREATE TEMP TABLE reference AS TABLE d;
 CALL sensor_compress.configure_archive('d','ts',0,10,'s');
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('d')=40; END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.7';
+ALTER EXTENSION sensor_compress UPDATE TO '1.6.1';
 CALL sensor_compress.configure_device_index('d','device');
 PREPARE pick(varchar) AS SELECT array_agg(ts ORDER BY ts) FROM d_all WHERE device=$1;
 DO $$

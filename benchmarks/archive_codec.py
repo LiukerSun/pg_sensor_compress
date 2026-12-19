@@ -86,7 +86,7 @@ def run(args):
     with sample.databases(2) as dbs, ExitStack() as stack:
         clients = {}
         for k, db, version, directory in zip(
-            ["text", "binary"], dbs, ["1.4", "1.7"], [args.legacy_dir, args.candidate_dir]
+            ["text", "binary"], dbs, ["1.4", "1.6.1"], [args.legacy_dir, args.candidate_dir]
         ):
             clients[k], result["arms"][k] = setup(stack, db, version, directory)
         for trial in range(args.rounds + 1):

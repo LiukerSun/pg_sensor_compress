@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Run inside the disposable Debian postgres container created by check.sh.
 set -euo pipefail
-: "$PACKAGE_VERSION" "$EXT_VERSION"
+umask 022
+: "${EXT_VERSION:?}"
+[[ "$EXT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+# The old 1.6.20 package used its CI run number as the patch component.
+# Keep the epoch in dpkg metadata only so 1.6.1 is an upgrade.
+PACKAGE_VERSION="1:$EXT_VERSION"
+dpkg --compare-versions "$PACKAGE_VERSION" gt 1.6.20
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \

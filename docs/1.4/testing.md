@@ -23,11 +23,11 @@ PR、主分支推送和手动运行发布工作流时执行构建和正确性检
 ```bash
 git status --short
 out=$(mktemp -d)
-bash ci/check.sh 0 "$out"
+bash ci/check.sh "$out"
 (cd "$out" && sha256sum -c SHA256SUMS)
 ```
 
-本地构建号 0 只用于验证。脚本启动临时容器，不接入外部业务库，不映射数据库端口。退出时清除容器。保留指定输出目录中的安装包、源码包、`build.json` 和校验清单。
+本地构建沿用控制文件的三段版本号。脚本启动临时容器，不接入外部业务库，不映射数据库端口。退出时清除容器。保留指定输出目录中的安装包、源码包、`build.json` 和校验清单。
 
 1. [构建脚本](../../ci/pg18.sh) 在 Debian 13、PostgreSQL 18 环境安装开发依赖，运行 `make`，将安装树写入暂存目录。用 `dpkg-deb` 生成包并在临时容器内安装。
 2. 用临时数据库集群执行 `make installcheck`，测试输入和预期输出一一对应。

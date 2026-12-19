@@ -16,7 +16,7 @@ from process_memory import snapshot
 
 def run(args):
     with sample.databases(1) as (db,), ExitStack() as stack:
-        info = sample.install(db, None, "1.7")
+        info = sample.install(db, None, "1.6.1")
         control = client(stack, db, info)
         control.execute("""CREATE TABLE sensor(id int primary key, ts int, device varchar(32), msg text);
             CREATE INDEX ON sensor(ts);

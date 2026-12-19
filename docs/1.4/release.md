@@ -5,7 +5,8 @@
 | 触发条件 | 构建与正确性检查 | 发布与清理 |
 | --- | --- | --- |
 | 指向 `main` 的 PR 新建、更新或重开 | 执行 | 跳过 |
-| 向 `main` 推送，包括合并 PR | 执行 | 成功后发正式版，重新下载并校验通过后清理对应 PR 分支 |
+| 向 `main` 推送，扩展版本未变 | 执行 | 跳过 |
+| 向 `main` 推送，显式提高扩展版本 | 执行 | 成功后发正式版，重新下载并校验通过后清理对应 PR 分支 |
 | 手动运行 PostgreSQL 18 CI and release | 执行 | 跳过 |
 | 手动运行 [ClickBench](../../benchmarks/clickbench/README.md#github-actions-手动运行) | 构建安装包并单独执行基准 | 跳过 |
 
@@ -25,7 +26,7 @@ git diff --cached --check
 git commit -m "perf: reduce archive reads"
 ```
 
-新增文件要按路径显式 `git add`。改动 SQL 接口或存储格式时，更新控制文件、升级脚本、Makefile 数据清单和升级回归。单纯发包沿用扩展版本。
+新增文件要按路径显式 `git add`。改动 SQL 接口或存储格式时，更新控制文件、升级脚本、Makefile 数据清单和升级回归。普通提交保留原版本。准备发布时，在一次提交中提高 `default_version`，提供从上一版升级到该版本的 SQL 脚本、安装清单和对应版本文档。
 
 ## 2. 测试与性能分析
 
@@ -33,7 +34,7 @@ git commit -m "perf: reduce archive reads"
 
 ```bash
 out=$(mktemp -d)
-bash ci/check.sh 0 "$out"
+bash ci/check.sh "$out"
 (cd "$out" && sha256sum -c SHA256SUMS)
 git push -u origin HEAD
 gh pr create --base main --web
@@ -46,7 +47,7 @@ PR 中说明变更、预期收益和风险。自动检查包括编译、安装�
 
 ## 3. 合并和发布
 
-核对 PR 最新提交和检查结果，使用 GitHub 的合并提交方式。保留开发分支，直到正式包校验成功。仓库设置中的合并即删分支应保持关闭。
+核对 PR 最新提交和检查结果。只有推送到 `main` 时控制文件中的版本号高于推送前，才会在检查成功后发布。使用 GitHub 的合并提交方式。保留开发分支，直到正式包校验成功。仓库设置中的合并即删分支应保持关闭。
 
 ```bash
 pr=$(gh pr view --json number --jq .number)
@@ -60,8 +61,9 @@ gh run watch "$run_id" --exit-status
 
 ### 版本与文件
 
-- 安装版本来自 `sensor_compress.control`。发布标签为 `v<扩展版本>.<工作流运行序号>`，例如 `v1.4.42`。PR 和手动检查也会消耗序号，失败会留空号。重新执行同一次运行沿用原序号。
-- 包版本示例为 `1.4.42`。SQL 扩展版本仍是 `1.4`，不需要每次构建都执行 SQL 升级。
+- 从 `1.6.1` 起，SQL 扩展、源码包名和安装包名使用 `sensor_compress.control` 中明确设置的三段版本号。Git 标签为 `v1.6.1`。构建次数、PR 和手动测试都不会改变版本号。
+- 旧发布 `v1.6.20` 对应 SQL 扩展 `1.6`，末尾的 20 是旧构建序号。旧标签保留。下载时以 GitHub 的 Latest 发布为准，按标签数字排序会把旧标签排在前面。
+- Debian 的 Version 字段从 `1:1.6.1` 起保留 epoch `1:`，让包管理器将它视为 `1.6.20` 的升级。SQL 版本、Git 标签与文件名不含 epoch。
 - 每次发布都提供 Debian 13 amd64 的 PostgreSQL 18 安装包、对应提交的 PGXS 源码压缩包和 `SHA256SUMS`。`build.json` 记录完整提交号和包版本，与安装包及源码一起计入校验清单。校验任务使用实际生成的安装包跑测试。发布任务下载同一份产物，校验通过后上传，再从 GitHub 下载核对。
 - 单次构建的 Actions 产物保留 14 天。正式版通过 [GitHub Releases](https://github.com/LiukerSun/pg_sensor_compress/releases) 保存。
 
@@ -108,6 +110,6 @@ git branch -d perf/archive-read
 
 1. 编译、安装、回归或三库校验失败时，查看失败步骤和回归差异，对照[测试流程](testing.md)定位问题。修复后提交到 PR 或主分支重新验证。
 2. 只有发布失败时，优先在 Actions 中单独重跑失败任务，复用原始产物。检查目标标签、提交、草稿状态和校验文件。已发布版本不覆盖，不移动标签。
-3. 如果上传中断留下草稿，先核对草稿与提交，再从同一次构建的产物补齐文件并核验。遇到同名标签指向另一个提交时停止发布，修复后通过新的提交生成新编号。
+3. 如果上传中断留下草稿，先核对草稿与提交，再从同一次构建的产物补齐文件并核验。遇到同名标签指向另一个提交时停止发布，核对已有发布后显式提高扩展版本。
 4. 需要回退部署时先检查 SQL 扩展版本和备份。1.4 已有统计归档视图的数据库不能仅替换为 1.3 的动态库。先在隔离环境验证恢复。
 5. 只有清理失败时，已发布的标签和包照常保留。检查分支是否继续开发、权限和保护规则，确认安全后重跑失败的清理任务。手动触发整个工作流只做验证。用 `python3 -B ci/cleanup.py LiukerSun/pg_sensor_compress <正式标签> <完整提交SHA>` 可只读预览候选分支。

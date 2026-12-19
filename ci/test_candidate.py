@@ -20,7 +20,7 @@ class CandidateChecks(unittest.TestCase):
     def test_sql_version(self):
         for module in (scale, memory, mixed):
             self.assertIsNone(module.arguments([]).candidate_version)
-            for version in ("1.5", "1.6", "1.7"):
+            for version in ("1.5", "1.6", "1.6.1"):
                 self.assertEqual(module.arguments(["--candidate-version", version]).candidate_version,
                                  version)
 

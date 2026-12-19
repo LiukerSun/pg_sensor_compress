@@ -1,6 +1,8 @@
-# 1.7 服务器性能与恢复验证
+# 历史记录 · 原 1.7 候选构建
 
-[首页 16 项查询与 12 组写入](../../../README.md#性能实测) · [配置](../README.md) · [校验和](SHA256SUMS) · [复算与测试命令](#环境和复算)
+当时测试的 SQL 扩展版本为 `1.7`，未正式发布。这里保留原始数据、版本号和未完成的测试范围。1.6.1 仅运行 [ClickBench 性能测试](../benchmarks/README.md)。
+
+[16 项查询与 12 组写入](business.md) · [配置](../README.md) · [校验和](SHA256SUMS) · [复算与测试命令](#环境和复算)
 
 **建议继续使用原表写入、定时分批归档。** 按设备查整年趋势时先测试文本设备索引。若同时有大量跨设备短窗口查询，保留近期热行。缓存按连接选用，默认关闭。查询选择性、块布局、并发归档和内存预算都会改变结果。
 
@@ -52,7 +54,7 @@
 
 每轮轮换执行顺序。预热一次后取 9 轮中位数。通过持久连接发送 SQL，计时至 libpq 或 libmysqlclient 缓冲完整结果，排除 Python 后处理。每轮与原生 PG 逐行比较，浮点字段及均值允许相对误差 0.000006 或绝对误差 0.0000001，其他字段严格一致。全表内容检查另将单精度数值归一化，逐行 SHA-256 后按模加和异或合并，顺序无关。摘要有碰撞可能。写入重放另核对有序摘要。
 
-[业务分轮样本](server.json.gz)的 `plain`、`mysql`、`16`、`17`、`indexed`、`grouped` 依次为原生 PG、MySQL、1.6、1.7 默认、1 天设备混排加索引、30 天设备分组。全量归档后，1.7 默认空间相对 PG 节省 93.58%，相对 MySQL 节省 92.69%。PG 与 MySQL 的物理占用口径见首页。不同导入顺序、页填充、重建索引与 VACUUM 会造成小差距，勿将 1.6 和 1.7 的占用差异归因于编码变更。
+[业务分轮样本](server.json.gz)的 `plain`、`mysql`、`16`、`17`、`indexed`、`grouped` 依次为原生 PG、MySQL、1.6、1.7 默认、1 天设备混排加索引、30 天设备分组。全量归档后，1.7 默认空间相对 PG 节省 93.58%，相对 MySQL 节省 92.69%。PG 与 MySQL 的物理占用口径见[历史业务实测](business.md)。不同导入顺序、页填充、重建索引与 VACUUM 会造成小差距，勿将 1.6 和 1.7 的占用差异归因于编码变更。
 
 - 单设备全年趋势返回 345 行。默认 1.7 访问 427 块、还原 9,699,747 个字段值。文本索引组访问 408 块、还原 6,413,619 个值。按设备分组后访问 77 块、还原 408,857 个值。三组耗时为 568.418、251.392、51.617 ms。筛选列还原与跳过整块都能降低成本。
 - 每批 100 行时，1.7 延后归档的前台吞吐比原生 PG 高约 0.32%，差距很小。计入之后的批量压缩，比原生 PG 低 41.5%。每次事务同步压缩低 57.6%。相同的 10,000 行在延后组形成 1 块，同步组形成 100 块。单行前台吞吐比原生低约 1.1%。这些数字只覆盖单连接写入。
@@ -194,7 +196,7 @@ A 中 3 列耗时比 1.4.9 降低 98.80%。B 中 1.7 默认全列比 1.6 慢 4.1
 从仓库根目录执行。CI 会校验压缩文件、样本轮数、可比结果、PID、预算、列范围、归档行数和混合负载清积压记录。持续测试单独校验已保存的部分样本。CI 不以本次机器的速度作为硬阈值。
 
 ```sh
-(cd docs/1.7/benchmarks && sha256sum -c SHA256SUMS)
+(cd docs/1.6.1/history && sha256sum -c SHA256SUMS)
 python3 -B -m unittest discover -s ci -p 'test_*.py'
 ```
 
@@ -202,7 +204,7 @@ python3 -B -m unittest discover -s ci -p 'test_*.py'
 
 ```python
 import gzip, json, statistics
-with gzip.open("docs/1.7/benchmarks/server.json.gz", "rt") as f:
+with gzip.open("docs/1.6.1/history/server.json.gz", "rt") as f:
     report = json.load(f)
 q = report["tables"]["cable"]["reads"]["annual_device"]
 print({k: statistics.median(v) for k, v in q["ms"].items()})
@@ -210,7 +212,9 @@ for k in report["arms"]:
     print(k, sum(t["space"][k]["bytes"] for t in report["tables"].values()) / 2**20)
 ```
 
-### 在隔离实例复测
+### 历史复测命令
+
+本节命令对应[更名前的源码](https://github.com/LiukerSun/pg_sensor_compress/tree/e105fd4df56bd3bfeadd0b033dd7202f764d10df)，仅供复核旧实验。当前 CI 和发版均无需业务服务器。
 
 使用独立的 Linux PG18 测试实例，数据库用户需能创建测试库并安装扩展。以下命令从源码根目录运行，结果存放在当前测试目录。两小时持续测试及扩展规模命令列出计划参数，实际完成范围见上文。先按 [ClickBench 测试指南](../../../benchmarks/clickbench/README.md)建立三套隔离目录，设置 `BASE14`、`BASE15`、`BASE16`，使用当前构建作为服务器默认扩展。设置 `PGHOST`、`PGPORT`、`PGUSER` 以及测试数据卷路径 `VOL`。同一组内使用相同主机、持久化设置和会话参数。
 

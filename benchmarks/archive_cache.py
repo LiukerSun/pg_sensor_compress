@@ -20,11 +20,11 @@ ARMS = {
     "v15_on": ("1.5", 64, False),
     "v16_off": ("1.6", 0, False),
     "v16_on": ("1.6", 64, False),
-    "off": ("1.7", 0, False),
-    "vectors": ("1.7", 64, False),
-    "on": ("1.7", 64, True),
-    "partial": ("1.7", 4, True),
-    "tiny": ("1.7", 1, True),
+    "off": ("1.6.1", 0, False),
+    "vectors": ("1.6.1", 64, False),
+    "on": ("1.6.1", 64, True),
+    "partial": ("1.6.1", 4, True),
+    "tiny": ("1.6.1", 1, True),
 }
 
 
@@ -175,7 +175,7 @@ def run(args):
     with sample.databases(4) as dbs, ExitStack() as stack:
         sessions = {}
         for version, db, directory in zip(
-            ("plain", "1.5", "1.6", "1.7"), dbs, (None, args.v15, args.v16, args.candidate_dir)
+            ("plain", "1.5", "1.6", "1.6.1"), dbs, (None, args.v15, args.v16, args.candidate_dir)
         ):
             info = None if version == "plain" else sample.install(db, directory, version)
             setup = client(stack, db, info)
@@ -189,7 +189,7 @@ def run(args):
             for k, (v, mb, tuples) in ARMS.items():
                 if v == version:
                     c = client(stack, db, info, mb)
-                    if v == "1.7":
+                    if v == "1.6.1":
                         c.execute(
                             f"SET sensor_compress.enable_archive_tuple_cache={'on' if tuples else 'off'};"
                         )

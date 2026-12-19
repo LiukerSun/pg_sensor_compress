@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "benchmarks"))
 from check_candidate import verify
 from wide_scale import BATCH, columns, extras
 
-EVIDENCE = ROOT / "docs/1.7/benchmarks"
+EVIDENCE = ROOT / "docs/1.6.1/history"
 
 
 def sample(name):

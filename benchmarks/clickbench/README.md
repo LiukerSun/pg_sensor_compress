@@ -1,6 +1,6 @@
 # ClickBench 复现手册
 
-[实测报告](../../docs/1.4/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
+[1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
 ## GitHub Actions 手动运行
 
@@ -26,8 +26,7 @@ work=$(mktemp -d)
 cd "$work"
 sample="$src/benchmarks/clickbench/sample.py"
 python3 "$sample" --prepare
-python3 "$sample" --rounds 9 --output sample.json
-python3 "$sample" --suite projections --output projections.json
+python3 "$sample" --suite clickbench --rounds 9 --serial --candidate-version 1.6.1 --output sample.json
 ```
 
 脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。传感器场景另见[传感器测试](../sensors.md)。

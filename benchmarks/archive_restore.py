@@ -43,8 +43,8 @@ def run(args):
         v16 = sample.install(old, args.previous_dir, "1.6")
         if sample.install(rollback, args.previous_dir, "1.6") != v16:
             raise ValueError("Recovery module differs from baseline")
-        v17 = sample.install(upgrade, None, "1.6")
-        if v16["module"] == v17["module"]:
+        candidate = sample.install(upgrade, None, "1.6")
+        if v16["module"] == candidate["module"]:
             raise ValueError("Old and new binaries must be isolated")
         out["baseline_module_sha256"] = v16["module_sha256"]
         src = client(stack, old, v16)
@@ -74,10 +74,10 @@ def run(args):
                 )
             )
             restore(upgrade, backup, listing)
-            new = client(stack, upgrade, v17)
+            new = client(stack, upgrade, candidate)
             if new.execute(EXPORT) != original:
                 raise ValueError("Restored 1.6 input differs")
-            new.execute("""ALTER EXTENSION sensor_compress UPDATE TO '1.7';
+            new.execute("""ALTER EXTENSION sensor_compress UPDATE TO '1.6.1';
                 CALL sensor_compress.configure_device_index('events','device',true);
                 SELECT sensor_compress.backfill_device_index('events');""")
             if new.execute(EXPORT) != original:
@@ -101,7 +101,7 @@ def run(args):
                 out[key] = scalar(
                     c, "SELECT extversion FROM pg_extension WHERE extname='sensor_compress';"
                 )
-            if [out[k] for k in ("old", "upgrade", "rollback")] != ["1.6", "1.7", "1.6"]:
+            if [out[k] for k in ("old", "upgrade", "rollback")] != ["1.6", "1.6.1", "1.6"]:
                 raise ValueError("Unexpected extension versions")
             out.update(
                 rows=13000, replayed=1000, recovered=True, sha256=hashlib.sha256(after).hexdigest()

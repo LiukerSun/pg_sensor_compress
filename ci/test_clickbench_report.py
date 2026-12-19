@@ -1,6 +1,7 @@
 """Replay saved samples and check trigger boundaries without running a benchmark."""
 
 import gzip
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -17,6 +18,19 @@ def archived():
 
 
 class ClickBenchReportTest(unittest.TestCase):
+    def test_patch_release_sample(self):
+        folder = ROOT / "docs/1.6.1/benchmarks"
+        raw = (folder / "click.json.gz").read_bytes()
+        self.assertEqual((folder / "SHA256SUMS").read_text().split(),
+                         [hashlib.sha256(raw).hexdigest(), "click.json.gz"])
+        data = json.loads(gzip.decompress(raw))
+        self.assertEqual(data["archive"]["version"], "1.6.1")
+        summary = render(data, "f" * 40)
+        report = (folder / "README.md").read_text(encoding="utf8")
+        for row in summary.splitlines():
+            if row.startswith("| Q") or row.startswith("| **Sum"):
+                self.assertIn(row.replace("Sum of medians", "合计"), report)
+
     def test_replay(self):
         data = archived()
         summary = render(data, "f" * 40)
@@ -61,3 +75,5 @@ class ClickBenchReportTest(unittest.TestCase):
         self.assertIn("/ci/parity.py", checks)
         self.assertIn("installcheck", pg)
         self.assertIn("archive_roundtrip.py", pg)
+        self.assertNotIn("GITHUB_RUN_NUMBER", release + checks + pg + click)
+        self.assertIn("needs.verify.outputs.publish == 'true'", release)

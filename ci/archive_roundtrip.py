@@ -30,7 +30,7 @@ def check(source, restored, directory):
         CALL sensor_compress.configure_archive('events','ts',0,10,'s');
         SELECT sensor_compress.compress_expired('events',90);
         ALTER EXTENSION sensor_compress UPDATE TO '1.6';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.7';
+        ALTER EXTENSION sensor_compress UPDATE TO '1.6.1';
         CALL sensor_compress.configure_device_index('events','device',true);
         SELECT sensor_compress.backfill_device_index('events',2);
         """)

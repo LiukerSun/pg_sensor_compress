@@ -1,12 +1,12 @@
-# 1.7 · 文本设备索引与会话缓存
+# 1.6.1 · 文本设备索引与会话缓存
 
-[服务器报告](benchmarks/README.md) · [手动 ClickBench](../../benchmarks/clickbench/README.md#github-actions-手动运行) · [分轮测量](benchmarks/) · [1.6 延迟物化](../1.6/README.md) · [1.5 块格式和类型](../1.5/README.md) · [普通表归档限制](../../README.md#使用限制)
+[ClickBench 实测](benchmarks/README.md) · [手动 ClickBench](../../benchmarks/clickbench/README.md#github-actions-手动运行) · [历史报告](history/README.md) · [1.6 延迟物化](../1.6/README.md) · [1.5 块格式和类型](../1.5/README.md) · [普通表归档限制](../../README.md#使用限制)
 
-已有应用继续向原表写入，用 `events_all` 查询冷热数据。1.7 沿用 SCC1 和 SCB1 格式。新功能按需开启，升级不会自动回填索引、重写历史块或在 `INSERT` 时执行压缩。
+已有应用继续向原表写入，用 `events_all` 查询冷热数据。1.6.1 沿用 SCC1 和 SCB1 格式。新功能按需开启，升级不会自动回填索引、重写历史块或在 `INSERT` 时执行压缩。
 
 ## 安装与升级
 
-以下命令适用于 PostgreSQL 18、UTF8 数据库和 Debian 系系统。候选代码从本分支构建。正式包以 [Releases](https://github.com/LiukerSun/pg_sensor_compress/releases) 中标明的扩展版本为准。
+以下命令适用于 PostgreSQL 18、UTF8 数据库和 Debian 系系统。源码构建方法如下。使用预编译包时，按[发布说明](../1.4/release.md#版本与文件)核对版本。
 
 ```sh
 sudo apt-get install build-essential postgresql-server-dev-18 libzstd-dev
@@ -15,6 +15,8 @@ make PG_CONFIG="$PG_CONFIG" with_llvm=no
 sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```
 
+旧包 `v1.6.20` 的 SQL 扩展版本是 `1.6`，可以直接升级到 `1.6.1`。Debian 包管理器使用 `1:1.6.1` 来保证版本顺序，SQL 命令只写 `1.6.1`。
+
 升级前备份并演练恢复。替换库文件时先停止使用旧库的进程，安装后重建连接或重启测试实例。检查目标数据库是否已安装扩展。
 
 ```sql
@@ -22,8 +24,8 @@ SELECT installed_version, default_version
 FROM pg_available_extensions WHERE name='sensor_compress';
 ```
 
-- 新数据库执行 `CREATE EXTENSION sensor_compress VERSION '1.7';`。
-- 已安装旧版的数据库执行 `ALTER EXTENSION sensor_compress UPDATE TO '1.7';`。每个数据库单独执行。旧视图保留。如从 1.4 或 1.5 升级，按 [1.6 说明](../1.6/README.md#安装与升级)核对每张表的原配置并重新绑定。
+- 新数据库执行 `CREATE EXTENSION sensor_compress VERSION '1.6.1';`。
+- 已安装旧版的数据库执行 `ALTER EXTENSION sensor_compress UPDATE TO '1.6.1';`。每个数据库单独执行。旧视图保留。如从 1.4 或 1.5 升级，按 [1.6 说明](../1.6/README.md#安装与升级)核对每张表的原配置并重新绑定。
 - 每个查询连接加载规划器钩子。连接池应在物理连接初始化时加载。没有预加载时，首次查询可能走完整解码路径。
 
 ```sql

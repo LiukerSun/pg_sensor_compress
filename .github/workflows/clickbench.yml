@@ -29,12 +29,12 @@ jobs:
         run: |
           set -euo pipefail
           version=$(awk -F"'" '/^default_version *=/ {print $2}' sensor_compress.control)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           docker run --rm --shm-size=1g \
             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
             --mount "type=bind,source=$RUNNER_TEMP/inputs,target=/inputs,readonly" \
             --mount "type=bind,source=$RUNNER_TEMP/clickbench,target=/reports" \
-            -e EXT_VERSION="$version" -e PACKAGE_VERSION="$version.$GITHUB_RUN_NUMBER" \
+            -e EXT_VERSION="$version" \
             postgres:18-trixie bash -euo pipefail -c '
               bash /src/ci/pg18.sh --build-only
               install -d -o postgres -g postgres /tmp/clickbench

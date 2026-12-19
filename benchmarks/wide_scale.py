@@ -192,12 +192,12 @@ def full_output(args, c, table, n):
 def replay(args, n):
     name = f"wide_{n}"
     if not args.candidate or args.candidate in (args.plain, args.previous):
-        raise ValueError("Use a new database with sensor_compress 1.7")
+        raise ValueError("Use a new database with sensor_compress 1.6.1")
     with ExitStack() as stack:
         arms = {
             "plain": stack.enter_context(connect(args.plain)),
             "previous": stack.enter_context(connect(args.previous, "1.6")),
-            "on": stack.enter_context(connect(args.candidate, "1.7")),
+            "on": stack.enter_context(connect(args.candidate, "1.6.1")),
         }
         on = arms["on"]
         candidate_shape = scalar(on, f"SELECT to_regclass('{name}') IS NOT NULL;")

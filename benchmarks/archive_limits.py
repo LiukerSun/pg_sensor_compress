@@ -100,7 +100,7 @@ def expect_error(c, sql, state, rollback=False):
 def run(args):
     report = {"started": utc(), "cases": {}, "memory": {}, "latency": {}, "errors": {}}
     with sample.databases(1) as (db,), ExitStack() as stack:
-        info = sample.install(db, args.candidate_dir, "1.7")
+        info = sample.install(db, args.candidate_dir, "1.6.1")
         owner = client(stack, db, info)
         owner.execute(
             "CREATE TABLE events(ts int,device int,msg text);"
