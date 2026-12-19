@@ -2,7 +2,7 @@
 
 PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的日志和事件表。应用照常用 `INSERT` 写入，近期明细和压缩后的历史数据都留在同一个数据库。
 
-[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [1.6.1 安装与升级](docs/1.6.1/README.md) · [1.6 文档](docs/1.6/README.md) · [1.5 文档](docs/1.5/README.md) · [1.4 文档](docs/1.4/README.md)
+[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [最新版本文档](docs/1.6.1/README.md) · [历史文档](#历史文档)
 
 ## 工作原理
 
@@ -72,6 +72,12 @@ ROLLBACK;
 - 投影列越多、命中行越多，解码和还原开销越大。会话缓存默认关闭。
 - 归档成功后，历史行从原表移出。原表的唯一约束、更新和删除仅覆盖剩余行。
 - 仅支持独立普通表。分区表、继承表、启用行级安全的表、被外键引用的表，以及有活动删除触发器或删除规则的表均不支持。
+
+## 历史文档
+
+- [1.6 文档](docs/1.6/README.md)
+- [1.5 文档](docs/1.5/README.md)
+- [1.4 文档](docs/1.4/README.md)
 
 ## 参考
 
