@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 from statistics import median
 
@@ -50,7 +51,42 @@ def archive(conn, name, rows, span):
     return int(scalar(conn, f"SELECT count(*) FROM {name}_sc_blocks;"))
 
 
-def projection(conn, large, evict):
+def backend_io(c):
+    """Linux storage reads charged to this backend, including filesystem readahead."""
+    raw = Path(f"/proc/{c.pid}/io").read_text()
+    return {k: int(v) for line in raw.splitlines() for k, v in [line.split(": ")]
+            if k in ("read_bytes", "rchar", "syscr")}
+
+
+def evict_files(conn, oid):
+    # Only the freshly created test relation, on the same Linux host.
+    # Never drop host caches. PostgreSQL already evicted the corresponding buffers.
+    if scalar(conn, "SHOW io_method;") != "sync":
+        raise ValueError("Use a disposable local PG18 instance with io_method=sync")
+    data = Path(scalar(conn, "SHOW data_directory;")).resolve(strict=True)
+    if Path(f"/proc/{conn.pid}/cwd").resolve(strict=True) != data:
+        raise ValueError("Storage tracing requires a local backend")
+    rel = scalar(conn, f"SELECT pg_relation_filepath({int(oid)}::regclass);")
+    path = (data / rel).resolve(strict=True)
+    if (not path.is_relative_to(data / 'base') or not path.name.isdigit() or
+            path.stat().st_uid != os.geteuid() or Path(str(path)+".1").exists()):
+        raise ValueError("Expected a single local test TOAST fork in pg_default")
+    with path.open("rb") as f:
+        os.fsync(f.fileno())
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    return path.stat().st_size
+
+
+def traced_plan(c, sql, physical):
+    if not physical:
+        return explain(c, sql), None
+    before = backend_io(c)
+    plan = explain(c, sql)
+    after = backend_io(c)
+    return plan, {k: after[k]-before[k] for k in before}
+
+
+def projection(conn, large, evict, physical=False):
     name = "wide" if large else "small"
     # Only columns 4..105 change. Force out-of-line payloads in both cases.
     fields = ",".join(f"md5((i*103+{k})::text)" +
@@ -58,6 +94,9 @@ def projection(conn, large, evict):
                       f" AS x{k}" for k in range(102))
     conn.execute(f"""CREATE TABLE {name} AS SELECT i AS ts,i%13 AS device,i-1 AS reading,
         {fields} FROM generate_series(0,2047) i;""")
+    # Measure column pruning alone. Row filtering would change the
+    # expected per-column restore count even with identical I/O.
+    conn.execute("SET sensor_compress.enable_archive_late_materialization=off;")
     query = f"SELECT device FROM {name} WHERE reading>0 ORDER BY ts;"
     expected = conn.execute(query)
     blocks = archive(conn, name, 2048, 256)
@@ -71,9 +110,11 @@ def projection(conn, large, evict):
                                    f"WHERE oid='{name}_sc_blocks'::regclass;")
             result[mode + "_evicted"] = json.loads(scalar(conn,
                 f"SELECT row_to_json(t) FROM pg_buffercache_evict_relation({int(relation)}::regclass) t;"))
+            if physical:
+                result[mode + "_toast_fork_bytes"] = evict_files(conn, relation)
         counters(conn)
         before = io_pages(conn, name)
-        plan = explain(conn, sql)
+        plan, first_io = traced_plan(conn, sql, physical)
         after = io_pages(conn, name)
         data = counters(conn)
         columns = data["columns"]
@@ -87,17 +128,20 @@ def projection(conn, large, evict):
             raise ValueError("Projected output differs")
         before_repeat = io_pages(conn, name)
         counters(conn)
-        repeat = explain(conn, sql)
+        repeat, repeat_io = traced_plan(conn, sql, physical)
         after_repeat = io_pages(conn, name)
         repeated = counters(conn)
         if repeated["columns"] != columns:
             raise ValueError("Unexpected projection counters on repeated access")
-        result[mode] = {"plan": plan, "metrics": data, "repeat": repeat,
+        result[mode] = {"first_io": first_io, "repeat_io": repeat_io, "plan": plan, "metrics": data, "repeat": repeat,
                         "repeat_metrics": repeated,
                         "repeat_toast_read_hit_index_read_hit": [
                             b - a for a, b in zip(before_repeat, after_repeat)],
                         "toast_read_hit_index_read_hit": [b - a for a, b in zip(before, after)],
                         "requested_bytes": sum(c["packed"] for c in columns.values())}
+    if physical and not (0 < result["three"]["first_io"]["read_bytes"] <
+                         result["all"]["first_io"]["read_bytes"]):
+        raise ValueError("Physical reads unverified on this host")
     result["per_block"] = []
     for start in range(0, 2048, 256):
         counters(conn)
@@ -107,6 +151,7 @@ def projection(conn, large, evict):
         if data["blocks"] != 1 or set(data["columns"]) != {"1", "2", "3"}:
             raise ValueError("Range did not select exactly one block")
         result["per_block"].append(data)
+    conn.execute("RESET sensor_compress.enable_archive_late_materialization;")
     return result
 
 
@@ -138,7 +183,7 @@ def compare(sessions, sql, expected, rounds):
 
 def run(args):
     with bench.databases(1) as (db,), ExitStack() as stack:
-        info = bench.install(db, args.candidate_dir, "1.5")
+        info = bench.install(db, args.candidate_dir, args.candidate_version)
 
         def connect(workers=0, cache=False):
             c = bench.connect(stack, db, info, "sensor_compress.enable_archive_cache", cache)
@@ -151,8 +196,8 @@ def run(args):
             base.execute("CREATE EXTENSION pg_buffercache;")
         base.execute("SET sensor_compress.enable_archive_timing=on;")
         report = {"module": info, "postgres": scalar(base, "SELECT version();"),
-                  "rounds": args.rounds, "small": projection(base, False, args.evict_toast),
-                  "wide": projection(base, True, args.evict_toast)}
+                  "rounds": args.rounds, "small": projection(base, False, args.evict_toast, args.physical_io),
+                  "wide": projection(base, True, args.evict_toast, args.physical_io)}
         if report["small"]["three"]["requested_bytes"] != report["wide"]["three"]["requested_bytes"]:
             raise ValueError("Payload requests grew with unreferenced columns")
         base.execute("""CREATE TABLE readings AS SELECT i AS ts, i%113 AS device,
@@ -207,11 +252,16 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate-dir", type=Path)
+    parser.add_argument("--candidate-version", help="SQL version, default from installed control")
+    parser.add_argument("--physical-io", action="store_true",
+                        help="On an isolated local Linux instance with io_method=sync only")
     parser.add_argument("--rounds", type=int, default=9)
     parser.add_argument("--evict-toast", action="store_true",
                         help="PG18 superuser on an isolated instance only, evict fixture TOAST buffers")
     parser.add_argument("--output", type=Path, default=Path("paths.json"))
     args = parser.parse_args()
+    if args.physical_io:
+        args.evict_toast = True
     if args.rounds < 9:
         parser.error("At least nine rounds required")
     args.output.write_text(json.dumps(run(args), indent=2) + "\n", encoding="utf8")

@@ -2,14 +2,14 @@
 
 [返回首页](../../README.md) · [1.4 聚合与 ClickBench](benchmarks/README.md) · [安装与归档手册](AI_GUIDE.md) · [自动发布](release.md)
 
-本流程分两层。主分支推送、指向主分支的 PR 和手动运行都会检查正确性并生成性能报告。需要决定归档策略或评估跨版本性能变化时，另在固定硬件上做三库压测。GitHub 托管运行器的速度不作为发布门槛。
+PR、主分支推送和手动运行发布工作流时执行构建和正确性检查。性能测量只在手动运行 [ClickBench](../../benchmarks/clickbench/README.md#github-actions-手动运行) 时进行。第 3 节及之后的历史测试方法保留给早期报告复核。
 
 ## 1. 定义通过条件
 
 | 检查 | 通过条件 | 失败时的处理 |
 | --- | --- | --- |
 | 构建与安装 | 用目标 PostgreSQL 的 PGXS 编译，安装打出的包，实际扩展版本符合控制文件 | 核对主版本、架构、Zstandard 和安装目录 |
-| 功能回归 | 六个 SQL 套件均通过，无非预期错误 | 保存 `regression.diffs` 和数据库日志，阻止发布 |
+| 功能回归 | 九个 SQL 套件均通过，无非预期错误 | 保存 `regression.diffs` 和数据库日志，阻止发布 |
 | 三库一致性 | 两档提交全部成功，按主键排序后所有字段与独立生成的期望值一致 | 记录失败组、批量、首个不同的 ID 和 SQLSTATE |
 | 同步压缩 | 本次归档行数等于本次插入行数，原表为空，块数与行数符合预期，再次调用返回 0 | 先查时间列、截止点、未提交事务及积压，不能漏算剩余数据 |
 | 性能结论 | 公布输入、各轮样本数、吞吐与延迟范围、并发方式、是否含提交与后台工作 | 环境不同或样本不足时单独列出，不直接横向推断 |
@@ -23,11 +23,11 @@
 ```bash
 git status --short
 out=$(mktemp -d)
-bash ci/check.sh 0 "$out"
+bash ci/check.sh "$out"
 (cd "$out" && sha256sum -c SHA256SUMS)
 ```
 
-本地构建号 0 只用于验证。脚本启动临时容器，不接入外部业务库，不映射数据库端口。退出时清除容器。保留指定输出目录中的安装包、源码包和校验清单。
+本地构建沿用控制文件的三段版本号。脚本启动临时容器，不接入外部业务库，不映射数据库端口。退出时清除容器。保留指定输出目录中的安装包、源码包、`build.json` 和校验清单。
 
 1. [构建脚本](../../ci/pg18.sh) 在 Debian 13、PostgreSQL 18 环境安装开发依赖，运行 `make`，将安装树写入暂存目录。用 `dpkg-deb` 生成包并在临时容器内安装。
 2. 用临时数据库集群执行 `make installcheck`，测试输入和预期输出一一对应。
@@ -40,35 +40,20 @@ bash ci/check.sh 0 "$out"
 | [archive](../../sql/archive.sql) | 从 1.2 升级、时间边界、空值、迟到行、结构变化和错误输入 | [archive.out](../../expected/archive.out) |
 | [archive_stats](../../sql/archive_stats.sql) | 1.3 升级、旧块回填、空值、权限、完整块跳过解码和边界回退 | [archive_stats.out](../../expected/archive_stats.out) |
 | [archive_pruning](../../sql/archive_pruning.sql) | 明细查询、时间和数值边界、类型转换、OR、NULL 与未知元数据 | [archive_pruning.out](../../expected/archive_pruning.out) |
+| [archive_columns](../../sql/archive_columns.sql) | 按列读取、类型和统计 | [archive_columns.out](../../expected/archive_columns.out) |
+| [archive_filters](../../sql/archive_filters.sql) | 过滤下推与执行器复核 | [archive_filters.out](../../expected/archive_filters.out) |
+| [archive_performance](../../sql/archive_performance.sql) | 设备索引、缓存和回退路径的正确性 | [archive_performance.out](../../expected/archive_performance.out) |
 
 3. [对照脚本](../../ci/parity.py) 在 MySQL 8.0 和同一 PostgreSQL 集群的两个独立数据库中执行。一个 PG 库验证未启用插件，另一个启用当前扩展。每组各建两张新表，每张插入 200 行。逐行提交和每次 100 行分别产生 200 块和 2 块。
 4. 对三组结果统一时间格式、按主键排序、逐字段比较。每档输出行数和 SHA-256。任何一个进程非零退出都阻止发布。小样本只验证写入协议与无损性。
 
-### 2.1 CI 性能分析
+### 2.1 手动 ClickBench
 
-[测量脚本](../../ci/performance.py)复用测试过的安装包。下列内容与产物保存在一起，PR 的 Actions 摘要展示 Markdown 报告。发布版也会附带报告和样本。
-
-| 指标 | 数据和方法 | 核验条件 |
-| --- | --- | --- |
-| 三库写入 | 1 行和 100 行两档，各预热一轮，按三组的 6 种顺序轮换。每组每轮单连接执行 100 笔事务 | 同步提交设置、逐行内容、每笔归档行数、无积压、各轮样本完整 |
-| [归档成本](../../benchmarks/archive_cost.sql) | 同一插件分别使用升级前创建和升级后新建的绑定，各归档 10 万行 | 载荷一致，新绑定带有统计 |
-| [聚合](../../benchmarks/archive_stats.sql) | 10 万行历史数据和 5,000 行热数据，测试全表、时间范围和回退 | 结果相同，执行计划按预期改写或回退 |
-| [预筛选](../../benchmarks/archive_pruning.sql) | 10 万行、200 块，测试时间、数值、OR、无匹配和文本过滤 | 两侧结果一致，开启后分别解码 2、1、2、0、200 块 |
-
-写入用相邻两次数据库时间戳之差近似一次事务耗时。包含事务、提交、SQL 客户端交互及采样开销，排除建连、建表和结果核对。每轮取最近秩 P50、P95、P99，表中报告各轮中位数。同步组在提交前显式执行压缩。写入对照仅反映这一轮的同机串行样本。
-
-三个 SQL 专项均预热后交替计时 9 轮。聚合记录动态 SQL 的执行耗时，预筛选记录 EXPLAIN ANALYZE 执行时间。比较同一场景的两种路径。原始 JSON 保留数据库版本、持久化设置、每笔写入耗时、行摘要和 SQL 计时输出。
-
-使用本次提交的脚本复算报告。CI 会逐字比对，缺轮、错误结果或复算不符均阻止发布。
-
-```bash
-python3 -B ci/performance.py "$out/performance.json" > "$out/replayed.md"
-cmp "$out/performance.md" "$out/replayed.md"
-```
+从 **Actions → ClickBench → Run workflow** 启动。工作流校验固定输入、查询结果和九轮耗时，生成独立报告。详见[运行方法和报告复算](../../benchmarks/clickbench/README.md#github-actions-手动运行)。
 
 ## 3. 性能试验准备
 
-保留下面的三库对照，另外执行[全年传感器业务负载](../../benchmarks/sensors.md)和[长连接宽表基准](../../benchmarks/clickbench/README.md)。两项专项均先预热再测至少 9 轮。区分单设备、分组、并发、少列与全列读取。按[产品目标](https://github.com/LiukerSun/pg_sensor_compress/issues/4)分别报告相对原生 PG 和旧版插件的结果，不修改已发布历史样本的计量口径。
+以下是历史三库和传感器试验方法。自动检查不再执行这些性能测试。需要核对旧数据时，可查阅[全年传感器业务负载](../../benchmarks/sensors.md)和[产品目标](https://github.com/LiukerSun/pg_sensor_compress/issues/4)。
 
 ### 3.1 记录环境并隔离
 

@@ -57,11 +57,15 @@ typedef struct
     uint64 filtered, scanned, selected, empty, skipped, filter_columns, filter_ns;
     uint64 hits, misses, bypasses, evictions, invalidations, reused;
     uint64 size_ns, encode_ns, compress_ns, decompress_ns, restore_ns, emit_ns;
+    uint64 slice_ns, lookup_ns, compare_ns, comparisons;
+    uint64 tuple_hits, tuple_builds, tuple_bypasses;
     ColumnStats col[MaxTupleAttributeNumber];
 } Metrics;
 
 static Metrics metrics;
 static bool enable_cache;
+static bool cache_tuples;
+static uint64 next_identity = 1;
 static bool enable_writes;
 static bool enable_timing;
 static int cache_kb;
@@ -102,7 +106,11 @@ typedef struct
     Oid role, rowtype, type;
     int att, typmod, nrows, rawlen;
     bytea *packed;
-    bool compact;
+    bool compact, hit;
+    uint64 identity;
+    uint64 *keys;
+    HeapTuple *tuples;
+    int nkeys, width;
     Datum *values;
     bool *nulls;
 } Vector;
@@ -115,11 +123,30 @@ typedef struct
     bool isnull;
 } RowFilter;
 
+/* Persist a byte-order independent UTF8 key. Only equality is safe.
+ * Hash collisions admit extra rows, rechecked by the original SQL. */
+static int64
+device_fingerprint(Datum value)
+{
+    text *str = DatumGetTextPP(value);
+    const unsigned char *p = (const unsigned char *) VARDATA_ANY(str);
+    Size len = VARSIZE_ANY_EXHDR(str);
+    uint64 key = UINT64CONST(14695981039346656037);
+
+    for (Size i = 0; i < len; ++i)
+        key = (key ^ p[i]) * UINT64CONST(1099511628211);
+    if ((Pointer) str != DatumGetPointer(value))
+        pfree(str);
+    return (int64) key;
+}
+
 static inline int64
 ordered_value(Oid type, Datum value)
 {
     switch (type)
     {
+        case TEXTOID:
+        case VARCHAROID: return device_fingerprint(value);
         case INT2OID: return DatumGetInt16(value);
         case INT4OID:
         case DATEOID: return DatumGetInt32(value);
@@ -169,7 +196,9 @@ parse_filters(ArrayType *program, TupleDesc desc, bytea *mask, RowFilter *filter
         if (att < 1 || att > desc->natts || !VARDATA_ANY(mask)[att-1] ||
             strategy < BTLessStrategyNumber || strategy > SC_IS_NOT_NULL ||
             (strategy <= BTGreaterStrategyNumber &&
-             !sc_ordered_type(TupleDescAttr(desc, att-1)->atttypid)))
+             !sc_ordered_type(TupleDescAttr(desc, att-1)->atttypid) &&
+             !(strategy == BTEqualStrategyNumber &&
+               sc_text_type(TupleDescAttr(desc, att-1)->atttypid))))
             sc_corrupt();
         filter->att = att-1;
         filter->strategy = strategy;
@@ -500,6 +529,9 @@ sc_init_columns(void)
     DefineCustomBoolVariable("sensor_compress.enable_archive_cache",
                              "Cache decoded archive columns in this backend.", NULL,
                              &enable_cache, false, PGC_USERSET, 0, NULL, assign_cache, NULL);
+    DefineCustomBoolVariable("sensor_compress.enable_archive_tuple_cache",
+                             "Reuse complete rows after exact column cache hits.", NULL,
+                             &cache_tuples, true, PGC_USERSET, 0, NULL, NULL, NULL);
     DefineCustomIntVariable("sensor_compress.archive_cache_kb",
                             "Maximum retained column memory per backend.", NULL,
                             &cache_kb, 16384, 0, 1048576, PGC_USERSET, GUC_UNIT_KB,
@@ -644,22 +676,36 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     {
         dlist_iter it;
 
+        start = timer_start();
         dlist_foreach(it, bucket_for(packed, att))
         {
             v = dlist_container(Vector, bucket, it.cur);
             if (v->att == att && v->rowtype == rowtype && v->role == GetUserId() &&
                 v->type == a->atttypid && v->typmod == a->atttypmod &&
                 v->nrows == n && v->rawlen == rawlen &&
-                VARSIZE(v->packed) == VARSIZE(packed) &&
-                memcmp(VARDATA(v->packed), VARDATA(packed), VARSIZE(packed) - VARHDRSZ) == 0)
+                VARSIZE(v->packed) == VARSIZE(packed))
             {
+                bool equal;
+
+                timer_stop(start, &metrics.lookup_ns);
+                start = timer_start();
+                equal = memcmp(VARDATA(v->packed), VARDATA(packed),
+                               VARSIZE(packed) - VARHDRSZ) == 0;
+                timer_stop(start, &metrics.compare_ns);
+                ++metrics.comparisons;
+                start = timer_start();
+                if (!equal)
+                    continue;
+                v->hit = true;
                 detach(v);
                 MemoryContextSetParent(v->context, CurrentMemoryContext);
+                timer_stop(start, &metrics.lookup_ns);
                 ++metrics.hits;
                 metrics.reused += rawlen;
                 return v;
             }
         }
+        timer_stop(start, &metrics.lookup_ns);
         ++metrics.misses;
         /* A hit is a complete vector, so it can be indexed by any row
          * list. Never insert or promote a newly decoded sparse vector. */
@@ -698,6 +744,8 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     v->nulls = palloc(sizeof(bool) * kept);
     if (cache)
     {
+        if (next_identity)
+            v->identity = next_identity++;
         v->packed = palloc(VARSIZE(packed));
         memcpy(v->packed, packed, VARSIZE(packed));
     }
@@ -772,6 +820,93 @@ legacy_rows(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected)
     ++metrics.legacy;
 }
 
+/* Cache one projection per anchor, never query results. Every vector
+ * must first hit by exact visible bytes, type, role and layout in this
+ * backend. A serial is a lifetime identity, not a content fingerprint.
+ * Evicted siblings can never validate an old projection by address reuse.
+ * The child context is charged to the normal LRU budget and follows the
+ * detached anchor on ERROR. Never promote sparse or newly decoded data. */
+static bool
+emit_cached(ReturnSetInfo *rs, Vector **vectors, int count, int n,
+            Datum *values, bool *nulls)
+{
+    Vector *anchor;
+    Size limit = (Size) cache_kb * 1024;
+    Size occupied = used_bytes;
+    MemoryContext child, old;
+    HeapTuple *tuples;
+    uint64 *identity;
+
+    if (!enable_cache || !cache_tuples || !count || !next_identity)
+        return false;
+    anchor = vectors[0];
+    for (int j = 0; j < count; ++j)
+    {
+        Vector *v = vectors[j];
+
+        if (!v->hit || v->compact || !v->identity)
+            return false;
+        if (VARSIZE(v->packed) > VARSIZE(anchor->packed))
+            anchor = v;
+        occupied += v->bytes;
+    }
+    if (anchor->tuples)
+    {
+        if (anchor->nkeys != count || anchor->width != rs->setDesc->natts)
+            return false;
+        for (int j = 0; j < count; ++j)
+            if (anchor->keys[j] != vectors[j]->identity)
+                return false;
+        for (int r = 0; r < n; ++r)
+        {
+            CHECK_FOR_INTERRUPTS();
+            tuplestore_puttuple(rs->setResult, anchor->tuples[r]);
+        }
+        metrics.tuple_hits += n;
+        return true;
+    }
+
+    /* Give the original vectors priority. Reserve headroom before
+     * allocating; very wide rows can exceed the estimate, so check
+     * actual bytes as well before committing the child to the LRU. */
+    if (occupied + (Size) n * (80 + count * 8) > limit * 3 / 4)
+        return false;
+    child = AllocSetContextCreate(anchor->context, "archive vector", ALLOCSET_SMALL_SIZES);
+    old = MemoryContextSwitchTo(child);
+    identity = palloc(sizeof(uint64) * count);
+    tuples = palloc(sizeof(HeapTuple) * n);
+    for (int j = 0; j < count; ++j)
+        identity[j] = vectors[j]->identity;
+    for (int r = 0; r < n; ++r)
+    {
+        CHECK_FOR_INTERRUPTS();
+        for (int j = 0; j < count; ++j)
+        {
+            Vector *v = vectors[j];
+
+            values[v->att] = v->values[r];
+            nulls[v->att] = v->nulls[r];
+        }
+        tuples[r] = heap_form_tuple(rs->setDesc, values, nulls);
+        tuplestore_puttuple(rs->setResult, tuples[r]);
+    }
+    MemoryContextSwitchTo(old);
+    if (occupied + MemoryContextMemAllocated(child, true) > limit * 3 / 4)
+    {
+        MemoryContextDelete(child);
+        ++metrics.tuple_bypasses;
+    }
+    else
+    {
+        anchor->keys = identity;
+        anchor->nkeys = count;
+        anchor->tuples = tuples;
+        anchor->width = rs->setDesc->natts;
+        metrics.tuple_builds += n;
+    }
+    return true;
+}
+
 static void
 read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
              bytea *mask, bool placeholder, ArrayType *program)
@@ -810,7 +945,9 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     length = toast_raw_datum_size(payload) - VARHDRSZ;
     if (length < 4 || length > MAX_BYTES * 2)
         sc_corrupt();
+    start = timer_start();
     directory = PG_DETOAST_DATUM_SLICE(payload, 0, header);
+    timer_stop(start, &metrics.slice_ns);
     data = VARDATA(directory);
     if (memcmp(data, "SCB1", 4) == 0)
     {
@@ -884,7 +1021,9 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
                     continue;
                 }
                 CHECK_FOR_INTERRUPTS();
+                start = timer_start();
                 part = PG_DETOAST_DATUM_SLICE(payload, offset, packed);
+                timer_stop(start, &metrics.slice_ns);
                 if (VARSIZE(part) != packed + VARHDRSZ)
                     sc_corrupt();
                 ++stats->requests;
@@ -915,6 +1054,8 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
             ++metrics.empty;
     }
     start = timer_start();
+    if (kept == n && emit_cached(rs, vectors, count, n, values, nulls))
+        kept = 0;  /* Already sent all rows to the tuplestore. */
     for (int r = 0; r < kept; ++r)
     {
         CHECK_FOR_INTERRUPTS();
@@ -974,7 +1115,11 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         ",\"hits\":" UINT64_FORMAT ",\"misses\":" UINT64_FORMAT
         ",\"bypasses\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT
         ",\"invalidations\":" UINT64_FORMAT ",\"reused_bytes\":" UINT64_FORMAT
+        ",\"comparisons\":" UINT64_FORMAT ",\"tuple_hit_rows\":" UINT64_FORMAT
+        ",\"tuple_build_rows\":" UINT64_FORMAT ",\"tuple_bypasses\":" UINT64_FORMAT
         ",\"cache_bytes\":%zu,\"entries\":%d,\"timing_ns\":{"
+        "\"slice\":" UINT64_FORMAT ",\"lookup\":" UINT64_FORMAT
+        ",\"compare\":" UINT64_FORMAT ","
         "\"size\":" UINT64_FORMAT ",\"encode\":" UINT64_FORMAT
         ",\"compress\":" UINT64_FORMAT ",\"decompress\":" UINT64_FORMAT
         ",\"restore\":" UINT64_FORMAT ",\"emit\":" UINT64_FORMAT
@@ -984,7 +1129,9 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         metrics.selected, metrics.empty, metrics.skipped, metrics.filter_columns,
         metrics.hits, metrics.misses,
         metrics.bypasses, metrics.evictions, metrics.invalidations,
-        metrics.reused, used_bytes, entries, metrics.size_ns, metrics.encode_ns,
+        metrics.reused, metrics.comparisons, metrics.tuple_hits, metrics.tuple_builds,
+        metrics.tuple_bypasses, used_bytes, entries, metrics.slice_ns, metrics.lookup_ns,
+        metrics.compare_ns, metrics.size_ns, metrics.encode_ns,
         metrics.compress_ns, metrics.decompress_ns, metrics.restore_ns, metrics.emit_ns, metrics.filter_ns);
     for (int i = 0; i < lengthof(metrics.col); ++i)
     {

@@ -1,0 +1,62 @@
+name: ClickBench
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clickbench-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sample:
+    name: PostgreSQL 18 · 100k rows · 43 queries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch and verify the pinned sample
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/clickbench"
+          cd "$RUNNER_TEMP/inputs"
+          python3 -B "$GITHUB_WORKSPACE/benchmarks/clickbench/sample.py" --prepare
+      - name: Build the package and measure the three PostgreSQL configurations
+        run: |
+          set -euo pipefail
+          version=$(awk -F"'" '/^default_version *=/ {print $2}' sensor_compress.control)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          docker run --rm --shm-size=1g \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/inputs,target=/inputs,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/clickbench,target=/reports" \
+            -e EXT_VERSION="$version" \
+            postgres:18-trixie bash -euo pipefail -c '
+              bash /src/ci/pg18.sh --build-only
+              install -d -o postgres -g postgres /tmp/clickbench
+              cd /tmp/clickbench
+              install -m 644 /inputs/create.sql /inputs/queries.sql /inputs/hits.tsv .
+              runuser -u postgres -- python3 -B /tmp/build/benchmarks/clickbench/sample.py \
+                --suite clickbench --rounds 9 --serial --candidate-version "$EXT_VERSION" \
+                --output sample.json
+              install -m 644 sample.json /reports/sample.json
+            '
+      - name: Verify results and show query medians
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/clickbench"
+          python3 -B "$GITHUB_WORKSPACE/ci/clickbench_report.py" sample.json "$GITHUB_SHA" > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          sha256sum sample.json report.md > SHA256SUMS
+      - name: Save ClickBench samples and summary
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clickbench-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/clickbench/
+          if-no-files-found: ignore
+          retention-days: 14

@@ -6,6 +6,7 @@ import csv
 import gzip
 import hashlib
 import io
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from datetime import datetime, timezone
 
 REV = "c61045f5e18de818d61dc8a867ac223132a6083e"
 DATA = "https://datasets.clickhouse.com/hits_compatible/hits.tsv.gz"
+PREFIX_BYTES = 40 * 1024 * 1024
 ROWS = 100000
 HASHES = {
     "queries.sql": "a7d6673357348ee9680443216b6f26f30d1dce9f313b419d38502417b2c2a219",
@@ -29,22 +31,35 @@ TIMER = re.compile(rb"^Time: ([\d.]+) ms[^\n]*\n", re.M)
 ENV = dict(os.environ, LC_ALL="C", LANG="C", PGCLIENTENCODING="UTF8")
 
 
+def fetch_hits():
+    # Some proxies ignore Range and advertise the entire 16 GB object.
+    # Close the pipe after 40 MiB even when the server returns HTTP 200.
+    cmd = ["curl", "-fsL", "--retry", "3", "--range", f"0-{PREFIX_BYTES - 1}", DATA]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as curl:
+        with curl.stdout:
+            prefix = curl.stdout.read(PREFIX_BYTES)
+    if curl.returncode and len(prefix) < PREFIX_BYTES:
+        raise subprocess.CalledProcessError(curl.returncode, cmd)
+    with gzip.GzipFile(fileobj=io.BytesIO(prefix)) as source:
+        return b"".join(islice(source, ROWS))
+
+
 def prepare():
     for name, wanted in HASHES.items():
         path = Path(name)
-        if not path.exists():
-            if name == "hits.tsv":
-                subprocess.run(["curl", "-fsSL", "--retry", "3", "--range", "0-41943039",
-                                "--max-filesize", "41943040", "-o", "prefix.gz", DATA], check=True)
-                with gzip.open("prefix.gz") as source, path.open("xb") as dest:
-                    for _ in range(ROWS):
-                        dest.write(source.readline())
-            else:
-                url = f"https://raw.githubusercontent.com/ClickHouse/ClickBench/{REV}/postgresql/{name}"
-                sql = subprocess.check_output(["curl", "-fsSL", "--retry", "3", url])
-                path.write_bytes(sql.rstrip() + b"\n")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != wanted:
+        existing = path.exists()
+        if existing:
+            data = path.read_bytes()
+        elif name == "hits.tsv":
+            data = fetch_hits()
+        else:
+            url = f"https://raw.githubusercontent.com/ClickHouse/ClickBench/{REV}/postgresql/{name}"
+            data = subprocess.check_output(["curl", "-fsSL", "--retry", "3", url]).rstrip() + b"\n"
+        if hashlib.sha256(data).hexdigest() != wanted:
             raise ValueError(f"Unexpected SHA-256 for {path}, check pinned inputs")
+        if not existing:
+            with path.open("xb") as dest:
+                dest.write(data)
 
 
 PSQL = ["psql", "-Xwqt", "--csv", "-v", "ON_ERROR_STOP=1", "-d"]

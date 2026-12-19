@@ -246,7 +246,7 @@ match_archive(Query *q, Archive *a)
         if (!IsA(v, Var) || v->varno != 2 || v->varattno != i ||
             v->varlevelsup || te->resjunk || i > list_length(a->op->colTypes) ||
             v->vartype != list_nth_oid(a->op->colTypes, i - 1) ||
-            (i == a->device_att && !sc_integer_type(v->vartype)) ||
+            (i == a->device_att && !sc_integer_type(v->vartype) && !sc_text_type(v->vartype)) ||
             (i == a->time_att && v->vartype != a->lo->vartype))
             return false;
     }
@@ -877,13 +877,36 @@ int8_const(int64 value)
                               Int64GetDatum(value), false, FLOAT8PASSBYVAL);
 }
 
+/* PostgreSQL relabels varchar as text for built-in equality. Only
+ * remove this binary-compatible implicit cast, never a transformation. */
+static Node *
+text_arg(Node *node)
+{
+    if (IsA(node, RelabelType))
+    {
+        RelabelType *cast = (RelabelType *) node;
+
+        if (cast->relabelformat == COERCE_IMPLICIT_CAST && cast->resulttype == TEXTOID &&
+            sc_text_type(exprType((Node *) cast->arg)))
+            return (Node *) cast->arg;
+    }
+    return node;
+}
+
+static bool
+bytewise_eq(Oid op, Oid collation)
+{
+    return OidIsValid(collation) && get_opcode(op) == F_TEXTEQ &&
+        get_collation_isdeterministic(collation);
+}
+
 static Expr *
 filter_key(Archive *a, Node *value)
 {
     if (!IsA(value, Const) &&
         !(IsA(value, Param) && ((Param *) value)->paramkind == PARAM_EXTERN))
         return NULL;
-    if (!sc_ordered_type(exprType(value)))
+    if (!sc_ordered_type(exprType(value)) && !sc_text_type(exprType(value)))
         return NULL;
     return (Expr *) makeFuncExpr(a->key_func, INT8OID, list_make1(copyObject(value)),
                                   InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
@@ -905,24 +928,43 @@ device_test(Archive *a, List *values)
 }
 
 /* IN on a device column can prune blocks, but is still evaluated row by
- * row by PostgreSQL. Only accept the built-in integer equality family. */
+ * row by PostgreSQL. Require built-in equality and deterministic text semantics. */
 static Node *
 device_list(Archive *a, ScalarArrayOpExpr *op)
 {
     Var *v;
     ArrayExpr *arr;
+    Node *input;
     List *keys = NIL;
     ListCell *cell;
     Oid family;
 
     if (!enable_device_index || !a->device_ids || !op->useOr ||
         op->opno >= FirstNormalObjectId || list_length(op->args) != 2 ||
-        !IsA(linitial(op->args), Var) || !IsA(lsecond(op->args), ArrayExpr))
+        !IsA(text_arg(linitial(op->args)), Var))
         return NULL;
-    v = linitial_node(Var, op->args);
-    arr = lsecond_node(ArrayExpr, op->args);
+    v = (Var *) text_arg(linitial(op->args));
+    input = lsecond(op->args);
+    /* varchar IN ('a','b') can relabel each element of a varchar[].
+     * No other element conversion is safe to bypass here. */
+    if (IsA(input, ArrayCoerceExpr))
+    {
+        ArrayCoerceExpr *cast = (ArrayCoerceExpr *) input;
+
+        if (cast->coerceformat != COERCE_IMPLICIT_CAST || cast->resulttype != TEXTARRAYOID ||
+            exprType((Node *) cast->arg) != VARCHARARRAYOID ||
+            !IsA(cast->elemexpr, RelabelType) ||
+            !IsA(text_arg((Node *) cast->elemexpr), CaseTestExpr))
+            return NULL;
+        input = (Node *) cast->arg;
+    }
+    if (!IsA(input, ArrayExpr))
+        return NULL;
+    arr = (ArrayExpr *) input;
     if (v->varno != 1 || v->varlevelsup || v->varattno != a->device_att ||
-        !sc_integer_type(v->vartype) || !sc_integer_type(arr->element_typeid) ||
+        !((sc_integer_type(v->vartype) && sc_integer_type(arr->element_typeid)) ||
+          (sc_text_type(v->vartype) && sc_text_type(arr->element_typeid) &&
+           bytewise_eq(op->opno, op->inputcollid))) ||
         arr->multidims || list_length(arr->elements) > 256)
         return NULL;
     family = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
@@ -944,6 +986,9 @@ device_list(Archive *a, ScalarArrayOpExpr *op)
                  cast->funcid == F_INT4_INT2))
                 item = linitial(cast->args);
         }
+        item = text_arg(item);
+        if (sc_text_type(v->vartype) != sc_text_type(exprType(item)))
+            return NULL;
         key = filter_key(a, item);
         if (!key)
             return NULL;
@@ -991,26 +1036,36 @@ collect_filters(Archive *a, Node *expr, List **program, Node **devices)
         Oid oid = op->opno;
         Oid family;
         Oid type;
+        Node *left, *right;
 
         if (list_length(op->args) != 2 || oid >= FirstNormalObjectId)
             return false;
-        if (IsA(linitial(op->args), Var))
+        left = text_arg(linitial(op->args));
+        right = text_arg(lsecond(op->args));
+        if (IsA(left, Var))
         {
-            v = linitial_node(Var, op->args);
-            bound = lsecond(op->args);
+            v = (Var *) left;
+            bound = right;
         }
-        else if (IsA(lsecond(op->args), Var))
+        else if (IsA(right, Var))
         {
-            v = lsecond_node(Var, op->args);
-            bound = linitial(op->args);
+            v = (Var *) right;
+            bound = left;
             oid = get_commutator(oid);
         }
         else
             return false;
         type = exprType(bound);
-        if (!OidIsValid(oid) || oid >= FirstNormalObjectId ||
-            !sc_ordered_type(v->vartype) ||
-            (type != v->vartype && !(sc_integer_type(type) && sc_integer_type(v->vartype))))
+        if (!OidIsValid(oid) || oid >= FirstNormalObjectId)
+            return false;
+        if (sc_text_type(v->vartype))
+        {
+            if (v->varattno != a->device_att || !sc_text_type(type) ||
+                !bytewise_eq(oid, op->inputcollid))
+                return false;
+        }
+        else if (!sc_ordered_type(v->vartype) ||
+                 (type != v->vartype && !(sc_integer_type(type) && sc_integer_type(v->vartype))))
             return false;
         family = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
         strategy = get_op_opfamily_strategy(oid, family);
@@ -1027,7 +1082,7 @@ collect_filters(Archive *a, Node *expr, List **program, Node **devices)
         v->varattno > list_length(a->cold->targetList))
         return false;
     if (enable_device_index && a->device_ids && v->varattno == a->device_att &&
-        strategy == BTEqualStrategyNumber && sc_integer_type(v->vartype))
+        strategy == BTEqualStrategyNumber && (sc_integer_type(v->vartype) || sc_text_type(v->vartype)))
         *devices = make_and_qual(*devices, device_test(a, list_make1(copyObject(key))));
     if (list_length(*program) >= 3 * SC_MAX_FILTERS)
         return false;
