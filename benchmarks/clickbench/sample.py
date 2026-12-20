@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local PostgreSQL comparisons on pinned ClickBench data. No leaderboard submission."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import csv
 import gzip
@@ -14,6 +15,7 @@ import platform
 import re
 import secrets
 import subprocess
+import sys
 from statistics import median
 from datetime import datetime, timezone
 
@@ -186,7 +188,7 @@ def connect(stack, db, info=None, switch=None, enabled=True):
     return session
 
 
-def load(db, archive, directory=None, version=None):
+def load(db, archive, directory=None, version=None, *, on_demand=False):
     psql(db, r"\i create.sql")
     times, _ = timed(db, r"""BEGIN;
 TRUNCATE hits;
@@ -196,7 +198,8 @@ VACUUM ANALYZE hits;""")
     info = {"load_ms": round(sum(times), 3)}
     if archive:
         info.update(install(db, directory, version))
-        times, count = timed(db, """CALL sensor_compress.configure_archive('hits','eventdate',0,86400);
+        policy = ",NULL,on_demand_stats=>true" if on_demand else ""
+        times, count = timed(db, f"""CALL sensor_compress.configure_archive('hits','eventdate',0,86400{policy});
 SELECT sensor_compress.compress_expired('hits',100000);
 VACUUM (FULL, ANALYZE) hits;
 VACUUM ANALYZE hits_sc_blocks;""")
@@ -212,6 +215,48 @@ VACUUM ANALYZE hits_sc_blocks;""")
     info["heap_table_bytes"] = int(psql(db, "SELECT pg_total_relation_size('hits');"))
     info["total_bytes"] = info["heap_table_bytes"] + info.get("block_table_bytes", 0)
     return info
+
+
+def block_digest(db):
+    # Ignore block IDs and JSON statistics. Require identical time ranges,
+    # row counts and compressed bytes, including the ordering inside blocks.
+    layout = psql(db, """SELECT slot,first_time,last_time,row_count,md5(payload)
+                         FROM hits_sc_blocks ORDER BY 1,2,3,4,5;""")
+    return hashlib.sha256(layout).hexdigest()
+
+
+def aggregate_memory(report, db, mode, info, lines):
+    """Replay ClickBench Q3/Q4 outside the timing loop on a dedicated Linux cluster."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from process_memory import Monitor, snapshot
+
+    with ExitStack() as stack:
+        clients = [connect(stack, db, info, STATS) for _ in range(4)]
+        for client in clients:
+            client.execute("SET max_parallel_workers_per_gather=0;")
+        pids = [c.pid for c in clients]
+        status = Path(f"/proc/{pids[0]}/status").read_text()
+        parent = int(next(line.split()[1] for line in status.splitlines() if line.startswith("PPid:")))
+        processes = clients[0].execute("SELECT pid,backend_type FROM pg_stat_activity ORDER BY pid;")
+        roles = {int(pid): role for pid, role in csv.reader(io.StringIO(processes.decode()))}
+        if {pid for pid, role in roles.items() if role == "client backend"} != set(pids):
+            raise ValueError("Memory sampling requires an isolated local PostgreSQL instance")
+        pids.extend(pid for pid in roles if pid not in pids)
+        pids.append(parent)
+        baseline = snapshot(pids)
+
+        def replay(client):
+            for _ in range(report["rounds"]):
+                for index in (2, 3):
+                    sql = lines[index].replace(" FROM hits", " FROM hits_all")
+                    digest = hashlib.sha256(client.execute(sql)).hexdigest()
+                    if digest != report["queries"][index]["result_sha256"]["plain"]:
+                        raise ValueError(f"Concurrent {mode} Q{index + 1} mismatch")
+
+        with ThreadPoolExecutor(max_workers=len(clients)) as pool, Monitor(pids, 2) as monitor:
+            list(pool.map(replay, clients))
+        return {"clients": len(clients), "queries": [3, 4], "rounds": report["rounds"],
+                "pids": pids, "baseline": baseline, "samples": monitor.samples}
 
 
 def fingerprint(db, table):
@@ -331,6 +376,19 @@ def benchmark(report, sessions, lines, rounds, reference):
         plan = sessions["on"].execute("EXPLAIN (VERBOSE,COSTS OFF) " + archived)
         q["plan"] = plan.decode().splitlines()
         q["stats_plan"] = b"__sc_partial_" in plan
+        if "demand" in sessions and i in (1, 3, 4, 7):
+            # Diagnose the fast paths outside all measured statements. Q1
+            # and Q7 need only block headers even without column_stats.
+            q["aggregate_metrics"] = {}
+            for mode in ("on", "demand"):
+                conn = sessions[mode]
+                conn.execute("SELECT sensor_compress.archive_metrics(true);")
+                output = conn.execute(archived)
+                if hashlib.sha256(output).hexdigest() != q["result_sha256"]["plain"]:
+                    raise ValueError(f"Q{i} {mode} aggregate changed on replay")
+                row = conn.execute("SELECT sensor_compress.archive_metrics(true);")
+                field, = next(csv.reader(io.StringIO(row.decode())))
+                q["aggregate_metrics"][mode] = json.loads(field)
         q["block_filter"] = any(
             (b"Filter:" in line or b"Index Cond:" in line) and
             any(name in line for name in (b"b.first_time", b"b.last_time", b"b.column_stats"))
@@ -343,6 +401,9 @@ def benchmark(report, sessions, lines, rounds, reference):
             raise ValueError(f"Pruning changed query output at Q{i}")
         if q["stats_plan"] and not (q["stable"] and same and q["plain_on_equal"]):
             raise ValueError(f"Aggregate result mismatch at Q{i}")
+        if "demand" in sessions and (not q["stable"] or
+                (i != 31 and not (q["plain_on_equal"] and same and q["demand_on_equal"]))):
+            raise ValueError(f"Archive policy comparison failed at Q{i}")
     fast = {q["id"] for q in report["queries"] if q["stats_plan"]}
     if report["suite"] == "clickbench" and report["toggle"] == STATS and not {1, 3, 4, 7}.issubset(fast):
         raise ValueError("Expected aggregate fast paths missing")
@@ -352,7 +413,9 @@ def benchmark(report, sessions, lines, rounds, reference):
     }
 
 
-def run(report, args, plain, archive, previous=None):
+def run(report, args, plain, archive, extra=None):
+    previous = extra if args.compare else None
+    demand = extra if args.include_on_demand else None
     report["postgres"] = psql(plain, "SELECT version();").decode().strip()
     report["settings"] = dict(csv.reader(io.StringIO(psql(plain, """SELECT name,setting
         FROM pg_settings WHERE name IN ('shared_buffers','work_mem','max_parallel_workers_per_gather',
@@ -365,6 +428,16 @@ def run(report, args, plain, archive, previous=None):
     report["row_digest"] = fingerprint(plain, "hits")
     if fingerprint(archive, "hits_all") != report["row_digest"]:
         raise ValueError("Full row multiset mismatch")
+    if demand:
+        info = report["demand"] = load(demand, True, args.candidate_dir, args.candidate_version,
+                                        on_demand=True)
+        if fingerprint(demand, "hits_all") != report["row_digest"]:
+            raise ValueError("On-demand row multiset mismatch")
+        report["archive"]["block_digest"] = block_digest(archive)
+        info["block_digest"] = block_digest(demand)
+        if (info["block_digest"] != report["archive"]["block_digest"] or
+                info["metadata_bytes"] != 0 or not report["archive"]["metadata_bytes"]):
+            raise ValueError("Expected identical blocks with and without statistics")
     if previous:
         report["previous"] = load(previous, True, args.compare, args.baseline_version)
         if fingerprint(previous, "hits_all") != report["row_digest"]:
@@ -384,11 +457,18 @@ def run(report, args, plain, archive, previous=None):
         else:
             sessions["off"] = connect(stack, archive, report["archive"], report["toggle"], False)
         sessions["on"] = connect(stack, archive, report["archive"], report["toggle"])
+        if demand:
+            sessions["demand"] = connect(stack, demand, report["demand"], STATS)
         report["serial"] = args.serial
         if args.serial:
             for conn in sessions.values():
                 conn.execute("SET max_parallel_workers_per_gather=0;")
         benchmark(report, sessions, lines, args.rounds, "previous" if previous else "off")
+    if args.sample_memory:
+        report["aggregate_memory"] = {
+            "on": aggregate_memory(report, archive, "on", report["archive"], lines),
+            "demand": aggregate_memory(report, demand, "demand", report["demand"], lines),
+        }
     if args.profile_decoder:
         with ExitStack() as stack:
             probe = connect(stack, archive, report["archive"], STATS, False)
@@ -401,12 +481,16 @@ def arguments(argv=None):
     mode.add_argument("--prepare", action="store_true")
     mode.add_argument("--compare", metavar="BASELINE_DIR", type=Path)
     mode.add_argument("--toggle", metavar="GUC", help="compare off/on for a registered boolean setting")
+    mode.add_argument("--include-on-demand", action="store_true",
+                      help="also archive without precomputed statistics in a separate database")
     parser.add_argument("--candidate-dir", type=Path, help="isolated build root, default: installed module")
     parser.add_argument("--candidate-version", help="SQL extension version, default: control file")
     parser.add_argument("--baseline-version", help="SQL extension version under --compare")
     parser.add_argument("--rounds", type=int, default=9, help="measured rounds per query, minimum 9")
     parser.add_argument("--suite", choices=("clickbench", "projections"), default="clickbench")
     parser.add_argument("--serial", action="store_true", help="disable parallel queries in every timed arm")
+    parser.add_argument("--sample-memory", action="store_true",
+                        help="replay Q3/Q4 concurrently on an isolated local Linux PostgreSQL instance")
     parser.add_argument("--profile-decoder", action="store_true", help="probe legacy row-array payloads")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -414,6 +498,10 @@ def arguments(argv=None):
         parser.error("--rounds must be at least 9")
     if args.baseline_version and not args.compare:
         parser.error("--baseline-version requires --compare")
+    if args.include_on_demand and args.suite != "clickbench":
+        parser.error("--include-on-demand requires --suite clickbench")
+    if args.sample_memory and (not args.include_on_demand or not sys.platform.startswith("linux")):
+        parser.error("--sample-memory requires --include-on-demand on Linux")
     return args
 
 
@@ -428,7 +516,7 @@ def main():
               "os": platform.platform(), "rows": ROWS, "input_sha256": HASHES["hits.tsv"],
               "unit": "ms", "queries": [], "rounds": args.rounds, "warmup": 1, "suite": args.suite,
               "toggle": None if args.compare else (args.toggle or STATS)}
-    with databases(3 if args.compare else 2) as created:
+    with databases(3 if args.compare or args.include_on_demand else 2) as created:
         run(report, args, *created)
         report["utc_end"] = datetime.now(timezone.utc).isoformat()
         output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

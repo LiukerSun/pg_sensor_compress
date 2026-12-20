@@ -31,6 +31,8 @@ def check(source, restored, directory):
         SELECT sensor_compress.compress_expired('events',90);
         ALTER EXTENSION sensor_compress UPDATE TO '1.6';
         ALTER EXTENSION sensor_compress UPDATE TO '1.6.1';
+        ALTER EXTENSION sensor_compress UPDATE TO '1.7.0';
+        CALL sensor_compress.configure_archive('events','ts',0,10,'s',on_demand_stats=>true);
         CALL sensor_compress.configure_device_index('events','device',true);
         SELECT sensor_compress.backfill_device_index('events',2);
         """)
@@ -44,6 +46,8 @@ def check(source, restored, directory):
         subprocess.run(["pg_restore", "-w", "-1", "-e", "-d", restored, backup], check=True, env=env)
     if sample.psql(restored, digest) != expected:
         raise ValueError("Mixed-format archive changed after pg_restore")
+    if sample.psql(restored, "SELECT on_demand_stats FROM events_sc_config;").strip() != b"t":
+        raise ValueError("Archive policy changed after pg_restore")
     filtered = "SELECT ts,amount,r FROM events_all WHERE device=1 AND ts>=0 ORDER BY ts;"
     first = sample.psql(source, filtered.replace("events_all", "expected"))
 
@@ -68,8 +72,14 @@ def check(source, restored, directory):
             raise ValueError("Aborted archive lost rows")
         if writer.execute("SELECT sensor_compress.backfill_device_index('events');").strip() != b"17":
             raise ValueError("Expected 17 blocks with unknown devices")
-        writer.execute("""SELECT sensor_compress.compress_expired('events');
-            SELECT sensor_compress.repack_archive('events');
+        writer.execute("SELECT sensor_compress.compress_expired('events');")
+        if writer.execute("""SELECT count(*) FROM events_sc_blocks
+                WHERE column_stats IS NULL;""").strip() != b"10":
+            raise ValueError("Restored on-demand policy did not skip statistics")
+        aggregate = "SELECT count(*),min(ts),sum(device),avg(amount) FROM events_all WHERE ts>=2;"
+        if writer.execute(aggregate) != writer.execute(aggregate.replace("events_all", "expected")):
+            raise ValueError("Mixed statistics changed aggregate results")
+        writer.execute("""SELECT sensor_compress.repack_archive('events');
             UPDATE events_sc_blocks SET column_stats=NULL;
             SELECT sensor_compress.backfill_archive_stats('events');
             INSERT INTO events VALUES (300,1,'new',NULL);""")
@@ -90,6 +100,8 @@ def check(source, restored, directory):
             GRANT SELECT ON events_all TO {role};
             SELECT sensor_compress.archive_metrics(true);
             SET LOCAL ROLE {role};""")
+        if reader.execute(aggregate) != writer.execute(aggregate):
+            raise ValueError("View-only aggregate returned different data")
         if reader.execute(digest) != writer.execute(digest) or reader.execute(filtered) != first + b"300,,new\n":
             raise ValueError("View-only reader returned different data")
         if reader.execute("""SELECT has_table_privilege('events_sc_blocks','select'),

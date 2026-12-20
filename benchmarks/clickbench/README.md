@@ -1,12 +1,12 @@
 # ClickBench 复现手册
 
-[1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
+[1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
 ## GitHub Actions 手动运行
 
 [ClickBench 工作流](../../.github/workflows/clickbench.yml)进入默认分支后，打开 **Actions → ClickBench → Run workflow**，选择待测分支。普通 PR、推送和发版不会启动基准。工作流只需要仓库读取权限，在 GitHub 托管的 Linux 运行器上创建临时 PostgreSQL 18 容器。无需云服务器、数据库密码或业务快照。
 
-每次用待测提交生成并安装 Debian 包，核对固定输入的 SHA-256。取 10 万行、105 列样本，执行全部 43 条查询。每组保持独立会话，关闭并行，先预热一次，再交错计时九轮。三组分别是原生 PG、插件关闭块统计、插件开启块统计。统计开关的两组使用相同归档。Q31 的 LIMIT 边界存在并列，额外核对全部有序分组。
+每次用待测提交生成并安装 Debian 包，核对固定输入的 SHA-256。取 10 万行、105 列样本，执行全部 43 条查询。每组保持独立会话，关闭并行，先预热一次，再交错计时九轮。1.7.0 工作流比较原生 PG、关闭统计读取、默认预计算和按需计算。关闭和开启统计读取的两组共用一份预计算归档。按需组使用独立数据库，归档时不生成列统计，查询优化保持开启。Q31 的 LIMIT 边界存在并列，额外核对全部有序分组。
 
 运行摘要列出各查询耗时中位数、各组中位数之和及存储节省比例。下载 `clickbench-*` 产物获取 `sample.json`、`report.md` 和 `SHA256SUMS`，保留 14 天。样本用于开发对比，不提交官方排行榜。共享运行器速度有波动，结果不作为发版门槛。
 
@@ -26,17 +26,24 @@ work=$(mktemp -d)
 cd "$work"
 sample="$src/benchmarks/clickbench/sample.py"
 python3 "$sample" --prepare
-python3 "$sample" --suite clickbench --rounds 9 --serial --candidate-version 1.6.1 --output sample.json
+python3 "$sample" --suite clickbench --rounds 9 --serial --include-on-demand \
+    --candidate-version 1.7.0 --output sample.json
 ```
 
-脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。传感器场景另见[传感器测试](../sensors.md)。
+脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。
+
+`--include-on-demand` 要求两份归档的块范围、行数和压缩内容摘要相同。计时后复查 Q1、Q3、Q4、Q7 的列读取。四组共 1,548 次计时和 172 次首次访问。复算报告会检查每组结果、统计字节和解码计数。验证旧版时去掉此参数并传入对应版本。
+
+在独占的本地 Linux 实例上追加 `--sample-memory` 可复现 [1.7.0 的内存采样](../../docs/1.7.0/benchmarks/README.md#短时并发内存)。脚本与服务器需共享 PID 命名空间，执行账户需能够读取服务器进程的 `/proc/<pid>/smaps_rollup`。先结束串行计时，再分别用四个连接并发执行 Q3、Q4 各九轮。该选项不在 GitHub 工作流中自动开启。
+
+在同一输入目录执行 `python3 "$src/benchmarks/clickbench/block_memory.py" > blocks.json` 可复现[分块与临时文件检查](../../docs/1.7.0/benchmarks/README.md#分块与临时文件)。脚本在新建的临时测试库中使用 1.7.0 和同一份 10 万行输入，只回放 Q3、Q4。输出记录各组查询后端的私有内存样本（字节）和写出的临时页数。
 
 ### 长连接与结果口径
 
 - 默认对照为未安装扩展的 `plain` 和同一份归档上关闭、开启统计的 `off`、`on`。每组独占一个持久的 psql 进程，先 LOAD、SET，再开始计时。每次请求后在计时区间外核实后端 PID。切换后端或进程异常会中止测试。
 - 每条查询每组先记录一次 `first_ms`，再轮换各组执行次序，至少计时 9 轮。一次完整运行计时 43 × 3 × 9 = 1,161 次，另有 129 次首次访问。首访可能命中先前查询或导入留下的缓存。磁盘冷读需要独立实验。
 - 计时从 psql 提交 SQL 到接收结果，排除连接、设置、结果摘要、PID 检查及执行计划。每条查询看 `median_ms` 与 `on_over_plain`，合计看 `total_median_ms`。输出的 `result_bytes` 是客户端 CSV 大小。空间节省按回收空间后原表与块表的关系总大小计算，含各自索引及 TOAST。扩展今后新增存储关系时须纳入计算。
-- 逐行核对三组完整行多重集摘要。检查 `stable`、`plain_on_equal`、`off_on_equal` 或 `previous_on_equal`。命中优化时核对结果。普通查询的并列排序与 LIMIT 可能改变返回次序或成员，需复核完整分组。保留历史报告原有的三轮、新连接口径，不能与这批数字直接拼接。
+- 逐行核对各数据库的完整行多重集摘要。检查 `stable`、`plain_on_equal`、`off_on_equal`、`demand_on_equal` 或 `previous_on_equal`。命中优化时核对结果。普通查询的并列排序与 LIMIT 可能改变返回次序或成员，需复核完整分组。保留历史报告原有的三轮、新连接口径，不能与这批数字直接拼接。
 - `--suite projections` 固定同一小时，读取 1、3、10、105 列，过滤和排序所需的列计入宽度。三组必须返回非空且一致的完整结果。输出 `buffer_plans` 供复查。BUFFERS、耗时、CSV 字节均不能单独证明按列物理读取。[验收要求](https://github.com/LiukerSun/pg_sensor_compress/issues/5)还需目标数据段请求、TOAST、实际 I/O、解压和类型还原的独立证据。
 
 ### 缓存开关对照

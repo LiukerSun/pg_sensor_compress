@@ -18,18 +18,61 @@ def archived():
 
 
 class ClickBenchReportTest(unittest.TestCase):
-    def test_patch_release_sample(self):
-        folder = ROOT / "docs/1.6.1/benchmarks"
-        raw = (folder / "click.json.gz").read_bytes()
-        self.assertEqual((folder / "SHA256SUMS").read_text().split(),
-                         [hashlib.sha256(raw).hexdigest(), "click.json.gz"])
-        data = json.loads(gzip.decompress(raw))
-        self.assertEqual(data["archive"]["version"], "1.6.1")
-        summary = render(data, "f" * 40)
+    def test_published_tables(self):
+        for version in ("1.6.1", "1.7.0"):
+            with self.subTest(version=version):
+                folder = ROOT / "docs" / version / "benchmarks"
+                raw = (folder / "click.json.gz").read_bytes()
+                expected = {name: digest for digest, name in
+                            (line.split() for line in (folder / "SHA256SUMS").read_text().splitlines())}
+                self.assertEqual(expected, {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                                            for p in folder.glob("*.json.gz")})
+                data = json.loads(gzip.decompress(raw))
+                self.assertEqual(data["archive"]["version"], version)
+                summary = render(data, "f" * 40)
+                report = (folder / "README.md").read_text(encoding="utf8")
+                self.assertEqual(summary.count("| Q"), 43)
+                for row in summary.splitlines():
+                    if row.startswith("| Q") or row.startswith("| **Sum"):
+                        self.assertIn(row.replace("Sum of medians", "合计"), report)
+
+    def test_on_demand_evidence(self):
+        raw = gzip.decompress((ROOT / "docs/1.7.0/benchmarks/click.json.gz").read_bytes())
+        data = json.loads(raw)
+        self.assertIn("175.55", render(data, "f" * 40))
+        del data["aggregate_memory"]
+        self.assertIn("On demand", render(data, "f" * 40))
+        cases = [
+            lambda d: d["demand"].update(block_digest="different"),
+            lambda d: d["demand"].update(metadata_bytes=42),
+            lambda d: d["queries"][2]["aggregate_metrics"]["demand"]["columns"].pop("21"),
+            lambda d: d["queries"][3]["aggregate_metrics"]["on"].update(placeholders=0),
+            lambda d: d["queries"][30]["all_groups_sha256"].update(demand="wrong"),
+            lambda d: d["aggregate_memory"]["demand"].update(samples=[]),
+        ]
+        for corrupt in cases:
+            data = json.loads(raw)
+            corrupt(data)
+            with self.subTest(corrupt=corrupt), self.assertRaises(ValueError):
+                render(data, "f" * 40)
+
+    def test_clickbench_block_memory(self):
+        folder = ROOT / "docs/1.7.0/benchmarks"
+        sample = json.loads(gzip.decompress((folder / "click.json.gz").read_bytes()))
+        memory = json.loads(gzip.decompress((folder / "blocks.json.gz").read_bytes()))
         report = (folder / "README.md").read_text(encoding="utf8")
-        for row in summary.splitlines():
-            if row.startswith("| Q") or row.startswith("| **Sum"):
-                self.assertIn(row.replace("Sum of medians", "合计"), report)
+        self.assertEqual(memory["input_sha256"], sample["input_sha256"])
+        self.assertEqual(memory["archive"]["version"], sample["archive"]["version"])
+        self.assertEqual([t["blocks"] for t in memory["trials"]], [22, 100, 500, 1000])
+        for trial in memory["trials"]:
+            row = f"| {trial['rows']:,} | {trial['blocks']:,} |"
+            for q in ("3", "4"):
+                data = trial["queries"][q]
+                if trial["rows"] == sample["rows"]:
+                    self.assertEqual(data["digest"], sample["queries"][int(q)-1]["result_sha256"]["plain"])
+                self.assertEqual(data["temp_written"] > 0, trial["blocks"] == 22)
+                row += f" {data['baseline']/2**20:.2f} / {max(data['private'])/2**20:.2f} |"
+            self.assertIn(row, report)
 
     def test_replay(self):
         data = archived()
@@ -61,6 +104,7 @@ class ClickBenchReportTest(unittest.TestCase):
         self.assertEqual(click.split("\non:\n", 1)[1].split("\n\n", 1)[0].strip(),
                          "workflow_dispatch:")
         self.assertIn("--suite clickbench --rounds 9 --serial", click)
+        self.assertIn("--include-on-demand", click)
         self.assertNotIn("secrets.", click)
         self.assertNotIn("id-token:", click)
         self.assertFalse((workflows / "aliyun-benchmark.yml").exists())

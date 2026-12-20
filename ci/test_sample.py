@@ -34,10 +34,14 @@ class SampleTest(unittest.TestCase):
 
     def test_arguments(self):
         self.assertEqual(sample.arguments([]).rounds, 9)
+        self.assertTrue(sample.arguments(["--include-on-demand"]).include_on_demand)
         args = sample.arguments(["--rounds", "11", "--candidate-version", "2.2",
                                  "--compare", "old", "--baseline-version", "2.0"])
         self.assertEqual((args.rounds, args.baseline_version, args.candidate_version), (11, "2.0", "2.2"))
         for options in (["--rounds", "8"], ["--baseline-version", "2.0"],
+                        ["--include-on-demand", "--compare", "old"],
+                        ["--include-on-demand", "--toggle", sample.STATS],
+                        ["--include-on-demand", "--suite", "projections"], ["--sample-memory"],
                         ["--compare", "old", "--toggle", sample.STATS]):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 sample.arguments(options)

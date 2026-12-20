@@ -25,7 +25,7 @@ jobs:
           mkdir "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/clickbench"
           cd "$RUNNER_TEMP/inputs"
           python3 -B "$GITHUB_WORKSPACE/benchmarks/clickbench/sample.py" --prepare
-      - name: Build the package and measure the three PostgreSQL configurations
+      - name: Build the package and compare PostgreSQL and both archive policies
         run: |
           set -euo pipefail
           version=$(awk -F"'" '/^default_version *=/ {print $2}' sensor_compress.control)
@@ -41,7 +41,7 @@ jobs:
               cd /tmp/clickbench
               install -m 644 /inputs/create.sql /inputs/queries.sql /inputs/hits.tsv .
               runuser -u postgres -- python3 -B /tmp/build/benchmarks/clickbench/sample.py \
-                --suite clickbench --rounds 9 --serial --candidate-version "$EXT_VERSION" \
+                --suite clickbench --rounds 9 --serial --include-on-demand --candidate-version "$EXT_VERSION" \
                 --output sample.json
               install -m 644 sample.json /reports/sample.json
             '
