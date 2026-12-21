@@ -1,8 +1,9 @@
 /* Block pruning, late materialization and aggregates on archive views.
  *
  * Keep the rewritten view, its relation locks, permissions and snapshot.
- * Full blocks emit a single placeholder row plus partial aggregates. Other
- * blocks still run the original decoder. No SPI or catalog DDL in planning.
+ * Full blocks with statistics emit a placeholder. For columnar archives a
+ * lateral aggregate reduces the remaining blocks one at a time. No SPI or
+ * catalog DDL in planning.
  */
 #include "postgres.h"
 #include "fmgr.h"
@@ -26,7 +27,9 @@
 #include "optimizer/pathnode.h"
 #include "optimizer/paths.h"
 #include "parser/parse_coerce.h"
+#include "parser/parse_relation.h"
 #include "parser/parsetree.h"
+#include "rewrite/rewriteManip.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -48,6 +51,7 @@ typedef struct
     SetOperationStmt *op;
     Query *hot;
     Query *cold;
+    Query *partials;
     FuncExpr *unnest;
     FuncExpr *read;
     Var *stats;
@@ -677,22 +681,6 @@ one_row(Query *arm, int att, enum Field f, Oid type)
 }
 
 static Expr *
-partial(Archive *a, int att, enum Field f, Oid type)
-{
-    Expr *block;
-    Expr *hot = one_row(a->hot, att, f, type);
-    Expr *raw = one_row(a->cold, att, f, type);
-
-    if (f == NVALUES && (att == 0 || att == a->time_att))
-        block = (Expr *) copyObject(a->nrows);
-    else if (att == a->time_att && (f == LOW || f == HIGH))
-        block = (Expr *) copyObject(f == LOW ? a->lo : a->hi);
-    else
-        block = field(a, att, f, type);
-    return slot(a, hot, choose(copyObject(a->whole), block, raw));
-}
-
-static Expr *
 aggregate(Aggref *source, Oid fn, Oid type, Expr *value)
 {
     Aggref *agg = copyObject(source);
@@ -704,6 +692,116 @@ aggregate(Aggref *source, Oid fn, Oid type, Expr *value)
     agg->aggargtypes = list_make1_oid(exprType((Node *) value));
     agg->args = list_make1(makeTargetEntry(value, 1, NULL, false));
     return (Expr *) agg;
+}
+
+/* Replace the LATERAL reader by a one-row subquery over that same reader.
+ * Its input is exactly one block. The native aggregate owns its transition
+ * state and the FunctionScan can spill its block tuplestore under work_mem.
+ * The WHERE clause is safe here only after time_bounds() has accepted it.
+ * The reader is RTE 1 inside the subquery, just like the caller's view. */
+static void
+begin_block_aggregate(Archive *a, Query *q)
+{
+    Query *sub = makeNode(Query);
+    RangeTblRef *ref = makeNode(RangeTblRef);
+    RangeTblEntry *rows = rt_fetch(2, a->cold->rtable);
+    ListCell *lc;
+
+    ref->rtindex = 1;
+    sub->commandType = CMD_SELECT;
+    sub->hasAggs = true;
+    sub->rtable = list_make1(rows);
+    sub->jointree = makeFromExpr(list_make1(ref), copyObject(q->jointree->quals));
+    /* Retain the original column positions for the join and UNION. Only
+     * the time witness can be referenced outside this subquery. */
+    foreach(lc, a->cold->targetList)
+    {
+        TargetEntry *te = lfirst_node(TargetEntry, lc);
+        Var *v = (Var *) te->expr;
+        Expr *out;
+
+        if (v->varattno == a->time_att && q->jointree->quals)
+        {
+            Aggref *source = (Aggref *) linitial_node(TargetEntry, q->targetList)->expr;
+            Var *time = makeVar(1, v->varattno, v->vartype, v->vartypmod, v->varcollid, 0);
+
+            out = aggregate(source, F_ANY_VALUE, v->vartype, (Expr *) time);
+        }
+        else
+            out = (Expr *) makeNullConst(v->vartype, v->vartypmod, v->varcollid);
+        sub->targetList = lappend(sub->targetList,
+                                 makeTargetEntry(out, te->resno, te->resname, false));
+    }
+    a->partials = sub;
+}
+
+static void
+finish_block_aggregate(Archive *a)
+{
+    ParseState *state = make_parsestate(NULL);
+    RangeTblEntry *rows = rt_fetch(2, a->cold->rtable);
+    ParseNamespaceItem *item;
+
+    /* All arguments referencing the block table are now outer Vars. */
+    IncrementVarSublevelsUp((Node *) a->read, 1, 0);
+    item = addRangeTableEntryForSubquery(state, a->partials,
+                                         copyObject(rows->alias), true, true);
+    lsecond(a->cold->rtable) = item->p_rte;
+    free_parsestate(state);
+}
+
+/* Match the slot types used by the stored statistics. In particular use
+ * native integer SUM transitions and widen the result before merging. */
+static Expr *
+block_partial(Archive *a, Aggref *source, int att, enum Field f, Oid type)
+{
+    Expr *out;
+    int pos = list_length(a->partials->targetList) + 1;
+
+    if (att == 0)
+        out = cast_value((Expr *) copyObject(source), INT4OID);
+    else
+    {
+        TargetEntry *te = linitial_node(TargetEntry, source->args);
+        Expr *input = copyObject(te->expr);
+        Oid argtype = exprType((Node *) input);
+
+        if (f == NVALUES)
+            out = cast_value(aggregate(source, F_COUNT_ANY, INT8OID, input), INT4OID);
+        else if (f == TOTAL)
+        {
+            if (argtype == INT2OID || argtype == INT4OID)
+                out = cast_value(aggregate(source, argtype == INT2OID ? F_SUM_INT2 : F_SUM_INT4,
+                                           INT8OID, input), NUMERICOID);
+            else if (argtype == INT8OID)
+                out = aggregate(source, F_SUM_INT8, NUMERICOID, input);
+            else
+                out = aggregate(source, type == NUMERICOID ? F_SUM_NUMERIC : F_SUM_FLOAT8,
+                                type, cast_value(input, type));
+        }
+        else
+            out = aggregate(source, source->aggfnoid, type, input);
+    }
+    a->partials->targetList = lappend(a->partials->targetList,
+        makeTargetEntry(out, pos, psprintf("__sc_block_%d", pos), false));
+    return (Expr *) makeVar(2, pos, type, -1, InvalidOid, 0);
+}
+
+static Expr *
+partial(Archive *a, Aggref *source, int att, enum Field f, Oid type)
+{
+    Expr *block;
+    Expr *hot = one_row(a->hot, att, f, type);
+    Expr *raw = a->partials ? block_partial(a, source, att, f, type)
+                            : one_row(a->cold, att, f, type);
+
+    if (f == NVALUES && (att == 0 || att == a->time_att))
+        block = (Expr *) copyObject(a->nrows);
+    else if (att == a->time_att && (f == LOW || f == HIGH))
+        block = (Expr *) copyObject(f == LOW ? a->lo : a->hi);
+    else
+        block = field(a, att, f, type);
+    return slot(a, hot, choose(copyObject(a->whole), block, raw));
 }
 
 static Expr *
@@ -722,20 +820,20 @@ merge_aggregate(Archive *a, Aggref *agg)
         case F_MIN_INT2: case F_MIN_INT4: case F_MIN_INT8:
         case F_MIN_FLOAT4: case F_MIN_FLOAT8: case F_MIN_NUMERIC:
         case F_MIN_TIMESTAMP: case F_MIN_TIMESTAMPTZ: case F_MIN_DATE:
-            return aggregate(agg, fn, type, partial(a, att, LOW, type));
+            return aggregate(agg, fn, type, partial(a, agg, att, LOW, type));
         case F_MAX_INT2: case F_MAX_INT4: case F_MAX_INT8:
         case F_MAX_FLOAT4: case F_MAX_FLOAT8: case F_MAX_NUMERIC:
         case F_MAX_TIMESTAMP: case F_MAX_TIMESTAMPTZ: case F_MAX_DATE:
-            return aggregate(agg, fn, type, partial(a, att, HIGH, type));
+            return aggregate(agg, fn, type, partial(a, agg, att, HIGH, type));
         case F_SUM_INT2: case F_SUM_INT4: case F_SUM_INT8: case F_SUM_NUMERIC:
             /* Preserve bigint output for sum(int2/int4) and numeric for
              * sum(int8/numeric). No coalesce: SUM(empty) must be NULL. */
             return cast_value(aggregate(agg, F_SUM_NUMERIC, NUMERICOID,
-                                        partial(a, att, TOTAL, NUMERICOID)), type);
+                                        partial(a, agg, att, TOTAL, NUMERICOID)), type);
         default:
             break;
     }
-    n = aggregate(agg, F_SUM_INT4, INT8OID, partial(a, att, NVALUES, INT4OID));
+    n = aggregate(agg, F_SUM_INT4, INT8OID, partial(a, agg, att, NVALUES, INT4OID));
     if (fn == F_COUNT_ || fn == F_COUNT_ANY)
     {
         coalesce = makeNode(CoalesceExpr);
@@ -748,7 +846,7 @@ merge_aggregate(Archive *a, Aggref *agg)
      * functions are strict. Always combine sums and counts, not averages. */
     return call2(type == NUMERICOID ? F_NUMERIC_DIV : F_FLOAT8DIV, type,
                  aggregate(agg, type == NUMERICOID ? F_SUM_NUMERIC : F_SUM_FLOAT8,
-                           type, partial(a, att, TOTAL, type)),
+                           type, partial(a, agg, att, TOTAL, type)),
                  cast_value(n, type));
 }
 
@@ -783,6 +881,10 @@ rewrite_aggregates(Query *q, Archive a)
     if (a.whole == NULL)
         a.whole = makeBoolConst(true, false);
 
+    /* An unqualified header-only query never needs to decode a block. */
+    if (!a.unnest && (a.needed || q->jointree->quals))
+        begin_block_aggregate(&a, q);
+
     foreach(lc, q->targetList)
     {
         TargetEntry *te = lfirst_node(TargetEntry, lc);
@@ -799,7 +901,9 @@ rewrite_aggregates(Query *q, Archive a)
     }
     if (!a.unnest)
     {
-        lfirst(list_nth_cell(a.read->args, 8)) = a.whole;
+        lfirst(list_nth_cell(a.read->args, 8)) = copyObject(a.whole);
+        if (a.partials)
+            finish_block_aggregate(&a);
         return true;
     }
     placeholder = makeNode(ArrayExpr);
