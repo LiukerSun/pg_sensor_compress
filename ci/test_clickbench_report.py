@@ -19,7 +19,7 @@ def archived():
 
 class ClickBenchReportTest(unittest.TestCase):
     def test_published_tables(self):
-        for version in ("1.6.1", "1.7.0", "1.8.0"):
+        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1"):
             with self.subTest(version=version):
                 folder = ROOT / "docs" / version / "benchmarks"
                 raw = (folder / "click.json.gz").read_bytes()
@@ -36,13 +36,13 @@ class ClickBenchReportTest(unittest.TestCase):
                     if row.startswith("| Q") or row.startswith("| **Sum"):
                         self.assertIn(row.replace("Sum of medians", "合计"), report)
 
-    def test_text_scan_evidence(self):
-        folder = ROOT / "docs/1.8.0/benchmarks"
+    def check_version_comparison(self, previous, version):
+        folder = ROOT / "docs" / version / "benchmarks"
         raw = gzip.decompress((folder / "compare.json.gz").read_bytes())
         versions = json.loads(raw)
         current = json.loads(gzip.decompress((folder / "click.json.gz").read_bytes()))
-        self.assertEqual(versions["previous"]["version"], "1.7.0")
-        self.assertEqual(versions["archive"]["version"], "1.8.0")
+        self.assertEqual(versions["previous"]["version"], previous)
+        self.assertEqual(versions["archive"]["version"], version)
         for key in ("module_sha256", "block_digest", "total_bytes"):
             self.assertEqual(versions["archive"][key], current["archive"][key])
         self.assertEqual(versions["row_digest"], current["row_digest"])
@@ -52,6 +52,29 @@ class ClickBenchReportTest(unittest.TestCase):
         for row in summary.splitlines():
             if row.startswith("| Q") or row.startswith("| **Sum"):
                 self.assertIn(row.replace("Sum of medians", "合计"), report)
+        return raw, versions
+
+    def test_predicate_and_group_scans(self):
+        raw, versions = self.check_version_comparison("1.8.0", "1.8.1")
+        metrics = versions["queries"][22]["scan_metrics"]
+        self.assertEqual(metrics["previous"]["columns"]["3"]["restored"], 100000)
+        self.assertEqual(metrics["on"]["columns"]["3"]["restored"], 13005)
+        cases = [
+            lambda d: d["queries"][5].pop("scan_metrics"),
+            lambda d: d["queries"][16]["scan_metrics"]["on"].update(emitted_fields=10500000),
+            lambda d: d["queries"][18]["scan_metrics"]["on"]["columns"]["40"].update(in_place=0),
+            lambda d: d["queries"][21]["scan_metrics"]["on"]["columns"]["14"].update(restored=100000),
+            lambda d: d["queries"][22]["scan_metrics"]["on"]["columns"]["14"].update(restored=13005),
+            lambda d: d["queries"][34]["scan_metrics"]["on"]["columns"]["14"].update(in_place=100001),
+        ]
+        for corrupt in cases:
+            data = json.loads(raw)
+            corrupt(data)
+            with self.subTest(corrupt=corrupt), self.assertRaises(ValueError):
+                render(data, "f" * 40)
+
+    def test_text_scan_evidence(self):
+        raw, versions = self.check_version_comparison("1.7.0", "1.8.0")
         metrics = versions["queries"][23]["scan_metrics"]
         self.assertEqual(len(metrics["previous"]["columns"]), 105)
         self.assertEqual(sum(c["decoded"] for c in metrics["previous"]["columns"].values()), 2310)

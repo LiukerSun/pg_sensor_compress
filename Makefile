@@ -4,7 +4,7 @@ OBJS = sensor_compress.o indexed.o mqtt.o archive_stats.o archive_columns.o
 DATA = sensor_compress--1.0.sql sensor_compress--1.0--1.1.sql sensor_compress--1.1--1.2.sql \
        sensor_compress--1.2--1.3.sql sensor_compress--1.3--1.4.sql sensor_compress--1.4--1.5.sql \
        sensor_compress--1.5--1.6.sql sensor_compress--1.6--1.6.1.sql sensor_compress--1.6.1--1.7.0.sql \
-       sensor_compress--1.7.0--1.8.0.sql
+       sensor_compress--1.7.0--1.8.0.sql sensor_compress--1.8.0--1.8.1.sql
 REGRESS = sensor_compress upgrade mqtt archive archive_stats archive_pruning archive_columns archive_filters archive_performance archive_on_demand archive_text
 SHLIB_LINK += -lzstd -lm
 PG_CONFIG ?= pg_config

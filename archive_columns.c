@@ -49,7 +49,7 @@ static const Oid wire_types[] = {
 
 typedef struct
 {
-    uint64 requests, packed, decoded, raw, restored;
+    uint64 requests, packed, decoded, raw, restored, in_place;
     int32 last_offset, last_length;
 } ColumnStats;
 
@@ -233,6 +233,51 @@ parse_filters(ArrayType *program, ArrayType *bounds, TupleDesc desc,
         }
     }
     return len/3;
+}
+
+/* A bounded conjunction of safe predicates is the only input here.
+ * Try cheap checks before LIKE, and positive matches before exclusions.
+ * Keep the original order within each class and read each column once. */
+static int
+filter_rank(const RowFilter *f)
+{
+    if (f->isnull || f->strategy == SC_IS_NULL || f->strategy == SC_IS_NOT_NULL)
+        return 0;
+    if (f->strategy == SC_TEXT_NOT_LIKE)
+        return 3;
+    if (f->strategy == SC_TEXT_LIKE)
+        return 2;
+    return 1;
+}
+
+static int
+order_filters(RowFilter *filters, int nf, int *order, bool *filtering)
+{
+    int count = 0;
+
+    for (int i = 1; i < nf; ++i)
+    {
+        RowFilter item = filters[i];
+        int j = i;
+
+        while (j > 0 && filter_rank(&item) < filter_rank(&filters[j-1]))
+        {
+            filters[j] = filters[j-1];
+            --j;
+        }
+        filters[j] = item;
+    }
+    for (int i = 0; i < nf; ++i)
+    {
+        int att = filters[i].att;
+
+        if (!filtering[att])
+        {
+            filtering[att] = true;
+            order[count++] = att;
+        }
+    }
+    return count;
 }
 
 /* The planner accepts deterministic collations only. Their text equality
@@ -648,7 +693,7 @@ retain(Vector *v)
 }
 
 static Datum
-read_value(Form_pg_attribute a, StringInfo src)
+read_value(Form_pg_attribute a, StringInfo src, int *in_place)
 {
     int len = a->attlen;
     const char *p;
@@ -685,7 +730,7 @@ read_value(Form_pg_attribute a, StringInfo src)
         case TEXTOID:
         case VARCHAROID:
         case BPCHAROID:
-            if (!pg_verify_mbstr(PG_UTF8, p, len, true))
+            if (len && !pg_verify_mbstr(PG_UTF8, p, len, true))
                 sc_corrupt();
             if (a->atttypmod >= VARHDRSZ)
             {
@@ -694,6 +739,27 @@ read_value(Form_pg_attribute a, StringInfo src)
                 if (chars > a->atttypmod - VARHDRSZ ||
                     (a->atttypid == BPCHAROID && chars != a->atttypmod - VARHDRSZ))
                     sc_corrupt();
+            }
+            /* Dense text vectors own the decompressed buffer. The four
+             * length bytes immediately before p have already been consumed.
+             * Short varlenas need no alignment. Never write a four-byte
+             * header at an unaligned address or touch the compressed input. */
+            if (in_place)
+            {
+                char *data = src->data + src->cursor - len;
+
+                if (len <= VARATT_SHORT_MAX - VARHDRSZ_SHORT)
+                {
+                    SET_VARSIZE_SHORT(data - VARHDRSZ_SHORT, len + VARHDRSZ_SHORT);
+                    ++*in_place;
+                    return PointerGetDatum(data - VARHDRSZ_SHORT);
+                }
+                if (PointerIsAligned(data, uint32))
+                {
+                    SET_VARSIZE(data - VARHDRSZ, len + VARHDRSZ);
+                    ++*in_place;
+                    return PointerGetDatum(data - VARHDRSZ);
+                }
             }
             return PointerGetDatum(cstring_to_text_with_len(p, len));
         case BYTEAOID:
@@ -733,7 +799,8 @@ read_value(Form_pg_attribute a, StringInfo src)
 
 static Vector *
 decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
-              int att, int n, ColumnStats *stats, const int *rows, int kept)
+              int att, int n, ColumnStats *stats, const int *rows, int kept,
+              bool predicate)
 {
     MemoryContext context, old;
     Vector *v;
@@ -741,6 +808,8 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     instr_time start;
     StringInfoData src;
     int next = 0;
+    bool reuse_text = kept == n && sc_text_type(a->atttypid);
+    int in_place = 0;
     bool cache = enable_cache && cache_kb > 0 && !IsParallelWorker() && !IsInParallelMode() &&
         (Size) n * (sizeof(Datum) + sizeof(bool)) + VARSIZE(packed) <= (Size) cache_kb * 1024;
 
@@ -790,6 +859,8 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     else
         ++metrics.bypasses;
 
+    context = AllocSetContextCreate(CurrentMemoryContext, "archive vector", ALLOCSET_SMALL_SIZES);
+    old = MemoryContextSwitchTo(context);
     start = timer_start();
     raw = sc_decompress_body("SCV1", PointerGetDatum(packed), rawlen);
     timer_stop(start, &metrics.decompress_ns);
@@ -800,8 +871,6 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     src.cursor = (n + 7) / 8;
     ++stats->decoded;
     stats->raw += rawlen;
-    context = AllocSetContextCreate(CurrentMemoryContext, "archive vector", ALLOCSET_SMALL_SIZES);
-    old = MemoryContextSwitchTo(context);
     v = palloc0(sizeof(Vector));
     v->context = context;
     v->role = GetUserId();
@@ -811,9 +880,11 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     v->typmod = a->atttypmod;
     v->nrows = n;
     v->rawlen = rawlen;
-    v->compact = kept < n;
-    v->values = palloc0(sizeof(Datum) * kept);
-    v->nulls = palloc(sizeof(bool) * kept);
+    /* Further predicates can shrink the row list again. Preserve the source
+     * indexes for their values. Only final output columns can pack densely. */
+    v->compact = !predicate && kept < n;
+    v->values = palloc0(sizeof(Datum) * (v->compact ? kept : n));
+    v->nulls = palloc(sizeof(bool) * (v->compact ? kept : n));
     if (cache)
     {
         if (next_identity)
@@ -824,8 +895,9 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     for (int r = 0; r < n; ++r)
     {
         bool absent = !(src.data[r / 8] & (1 << (r % 8)));
+        int pos = v->compact ? next : r;
 
-        if (v->compact && (next == kept || rows[next] != r))
+        if (kept < n && (next == kept || rows[next] != r))
         {
             /* Skip the wire representation without invoking type input,
              * copying text, or allocating Datums for rejected rows. */
@@ -846,10 +918,10 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
             }
             continue;
         }
-        v->nulls[next] = absent;
+        v->nulls[pos] = absent;
         if (!absent)
         {
-            v->values[next] = read_value(a, &src);
+            v->values[pos] = read_value(a, &src, reuse_text ? &in_place : NULL);
             ++stats->restored;
         }
         ++next;
@@ -857,7 +929,9 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     if (src.cursor != src.len || next != kept)
         sc_corrupt();
     MemoryContextSwitchTo(old);
-    pfree(raw);
+    stats->in_place += in_place;
+    if (!in_place)
+        pfree(raw);
     timer_stop(start, &metrics.restore_ns);
     return v;
 }
@@ -1018,7 +1092,8 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     RowFilter filters[SC_MAX_FILTERS];
     bool *filtering = palloc0(width * sizeof(bool));
     int *rows = NULL;
-    int nf, kept;
+    int *order, *offsets;
+    int nf, npred, nread, kept;
     int count = 0;
     instr_time start;
     Datum *values = palloc0(sizeof(Datum) * width);
@@ -1062,6 +1137,10 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     if (!mask)
         ++metrics.full;
 
+    order = palloc(sizeof(int) * width);
+    offsets = palloc(sizeof(int) * width);
+    npred = order_filters(filters, nf, order, filtering);
+    nread = npred;
     /* Validate the entire directory before fetching even one stream. */
     for (int i = 0; i < width; ++i)
     {
@@ -1075,6 +1154,9 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
             raw < (n + 7) / 8 || raw > MAX_BYTES - total ||
             packed <= HEADER_SIZE || packed > length - offset)
             sc_corrupt();
+        offsets[i] = offset;
+        if ((!mask || VARDATA_ANY(mask)[i]) && !filtering[i])
+            order[nread++] = i;
         total += raw;
         offset += packed;
     }
@@ -1086,61 +1168,49 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
         rows = palloc(sizeof(int) * n);
         for (int r = 0; r < n; ++r)
             rows[r] = r;
-        for (int i = 0; i < nf; ++i)
-            filtering[filters[i].att] = true;
         ++metrics.filtered;
         metrics.scanned += n;
     }
     kept = n;
-    /* First restore predicate columns completely. Only qualifying rows
-     * need values for the other columns. Empty blocks need no more I/O. */
-    for (int pass = nf ? 0 : 1; pass < 2; ++pass)
+    /* The same sorted source row numbers drive all predicate and output
+     * decoders. A zero count skips every remaining TOAST slice. */
+    for (int j = 0; j < nread; ++j)
     {
-        offset = header;
-        for (int i = 0; i < width; ++i)
+        int i = order[j];
+        int packed = read32(data + PREFIX + ENTRY * i + 12);
+        ColumnStats *stats = &metrics.col[i];
+        bytea *part;
+        Vector *v;
+
+        if (!kept)
         {
-            const char *entry = data + PREFIX + ENTRY * i;
-            int packed = read32(entry + 12);
-
-            if ((!mask || VARDATA_ANY(mask)[i]) && filtering[i] == (pass == 0))
-            {
-                ColumnStats *stats = &metrics.col[i];
-                bytea *part;
-                Vector *v;
-
-                if (!kept)
-                {
-                    ++metrics.skipped;
-                    offset += packed;
-                    continue;
-                }
-                CHECK_FOR_INTERRUPTS();
-                start = timer_start();
-                part = PG_DETOAST_DATUM_SLICE(payload, offset, packed);
-                timer_stop(start, &metrics.slice_ns);
-                if (VARSIZE(part) != packed + VARHDRSZ)
-                    sc_corrupt();
-                ++stats->requests;
-                stats->packed += packed;
-                stats->last_offset = offset;
-                stats->last_length = packed;
-                v = decode_vector(part, read32(entry + 8), rowtype, TupleDescAttr(desc, i),
-                                  i, n, stats, rows, pass == 0 ? n : kept);
-                /* A cached vector can be reused in a different projection. */
-                v->out = map ? map[i] : i;
-                vectors[count++] = v;
-                pfree(part);
-                if (pass == 0)
-                {
-                    ++metrics.filter_columns;
-                    start = timer_start();
-                    for (int j = 0; j < nf; ++j)
-                        if (filters[j].att == i)
-                            kept = select_rows(v, &filters[j], rows, kept);
-                    timer_stop(start, &metrics.filter_ns);
-                }
-            }
-            offset += packed;
+            metrics.skipped += nread - j;
+            break;
+        }
+        CHECK_FOR_INTERRUPTS();
+        start = timer_start();
+        part = PG_DETOAST_DATUM_SLICE(payload, offsets[i], packed);
+        timer_stop(start, &metrics.slice_ns);
+        if (VARSIZE(part) != packed + VARHDRSZ)
+            sc_corrupt();
+        ++stats->requests;
+        stats->packed += packed;
+        stats->last_offset = offsets[i];
+        stats->last_length = packed;
+        v = decode_vector(part, read32(data + PREFIX + ENTRY * i + 8), rowtype,
+                          TupleDescAttr(desc, i), i, n, stats, rows, kept, j < npred);
+        /* A cached vector can be reused in a different projection. */
+        v->out = map ? map[i] : i;
+        vectors[count++] = v;
+        pfree(part);
+        if (j < npred)
+        {
+            ++metrics.filter_columns;
+            start = timer_start();
+            for (int k = 0; k < nf && kept; ++k)
+                if (filters[k].att == i)
+                    kept = select_rows(v, &filters[k], rows, kept);
+            timer_stop(start, &metrics.filter_ns);
         }
     }
     if (nf)
@@ -1296,9 +1366,10 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         appendStringInfo(&json,
             "%s\"%d\":{\"requests\":" UINT64_FORMAT ",\"packed\":" UINT64_FORMAT
             ",\"decoded\":" UINT64_FORMAT ",\"raw\":" UINT64_FORMAT
-            ",\"restored\":" UINT64_FORMAT ",\"last_offset\":%d,\"last_length\":%d}",
+            ",\"restored\":" UINT64_FORMAT ",\"in_place\":" UINT64_FORMAT
+            ",\"last_offset\":%d,\"last_length\":%d}",
             first ? "" : ",", i + 1, c->requests, c->packed, c->decoded, c->raw,
-            c->restored, c->last_offset, c->last_length);
+            c->restored, c->in_place, c->last_offset, c->last_length);
         first = false;
     }
     appendStringInfoString(&json, "}}");

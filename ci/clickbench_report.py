@@ -14,6 +14,8 @@ from process_memory import simultaneous_peak
 
 ARMS = ("plain", "off", "on")
 AGGREGATE_COLUMNS = {1: set(), 3: {"21", "41"}, 4: {"10"}, 7: set()}
+SCAN_QUERIES_180 = (5, 11, 13, 21, 22, 23, 24, 25, 31, 34)
+GROUP_TEXT_COLUMNS = {6: "40", 17: "40", 18: "40", 19: "40", 34: "14", 35: "14"}
 
 
 def check(ok, message):
@@ -37,10 +39,12 @@ def verify_paths(query, blocks):
 def verify_scans(data):
     blocks = data["archive"]["blocks"]
     modes = {"on"} | ({"demand", "previous"} & data.keys())
-    widths = {5: 1, 11: 2, 13: 1, 21: 1, 22: 2, 23: 4, 24: 105, 25: 2, 31: 5, 34: 1}
+    legacy = data["archive"]["version"] == "1.8.0"
+    widths = {5: 1, 6: 1, 11: 2, 13: 1, 17: 2, 18: 2, 19: 3,
+              21: 1, 22: 2, 23: 4, 24: 105, 25: 2, 31: 5, 34: 1, 35: 1}
     # Non-null columns used only after the predicate, in source column order.
     late = {11: ("10",), 23: ("10",), 25: ("5",), 31: ("8", "16", "21", "39")}
-    for number in SCAN_QUERIES:
+    for number in (SCAN_QUERIES_180 if legacy else SCAN_QUERIES):
         samples = data["queries"][number - 1].get("scan_metrics", {})
         check(set(samples) == modes, f"Q{number} missing scan metrics")
         for mode, m in samples.items():
@@ -56,11 +60,23 @@ def verify_scans(data):
             check(m["projected_blocks"] == blocks and
                   m["emitted_fields"] == rows * widths[number],
                   f"Q{number} unexpected {mode} projection")
-            if number in (5, 34):
+            if number == 5 or number in GROUP_TEXT_COLUMNS:
                 check(rows == ROWS, f"Q{number} incomplete scan")
             else:
                 check(m["filter_input_rows"] == ROWS and m["filter_output_rows"] == rows,
                       f"Q{number} incomplete text filter")
+            if not legacy and number in GROUP_TEXT_COLUMNS:
+                text = columns.get(GROUP_TEXT_COLUMNS[number], {})
+                check(len(columns) == widths[number] and text.get("restored") == ROWS and
+                      0 < text.get("in_place", 0) <= ROWS,
+                      f"Q{number} invalid {mode} text reuse")
+            if not legacy and number in (22, 23):
+                # Pinned input. Non-empty phrases leave 13,005 candidates.
+                expected = ({"40": ROWS, "14": 13005} if number == 22 else
+                            {"40": ROWS, "3": 13005, "14": 52, "10": 52})
+                check(rows == (0 if number == 22 else 52) and
+                      {k: v["restored"] for k, v in columns.items()} == expected,
+                      f"Q{number} unexpected {mode} predicate decoding")
             if number == 24:
                 check(rows == 0 and m["empty_blocks"] == blocks and
                       set(columns) == {"14"} and columns["14"]["decoded"] == blocks and

@@ -1284,8 +1284,91 @@ project_reader(Archive *a)
     return fn;
 }
 
-/* Describe only the selected columns to FunctionScan. Unreferenced slots
- * in the UNION keep their original types without widening each stored row. */
+/* Compact parallel target, name, type, typmod and collation lists in the
+ * private query tree. This also works for IntList and OidList. */
+static List *
+selected_items(List *items, const char *selected)
+{
+    int kept = 0;
+
+    for (int i = 0; i < list_length(items); ++i)
+        if (selected[i])
+            *list_nth_cell(items, kept++) = *list_nth_cell(items, i);
+    return list_truncate(items, kept);
+}
+
+/* An arm with NULL placeholders forces a full-width Nested Loop and an
+ * extra Subquery Scan above it. Keep both UNION ALL arms narrow. A simple
+ * outer projection preserves the view's original attribute numbers without
+ * touching the caller's grouping expressions or any permission checks. */
+static void
+narrow_union(Archive *a, const char *selected, int width)
+{
+    RangeTblEntry *left = rt_fetch(1, a->set->rtable);
+    RangeTblEntry *right = rt_fetch(2, a->set->rtable);
+    Query *outer;
+    RangeTblRef *ref;
+    ParseState *state;
+    ParseNamespaceItem *item;
+    int pos = 0;
+
+    if (a->op->groupClauses || list_length(a->op->colTypes) != width ||
+        list_length(a->op->colTypmods) != width || list_length(a->op->colCollations) != width ||
+        list_length(left->eref->colnames) != width || list_length(right->eref->colnames) != width)
+        return;
+    for (int i = 0; i < width; ++i)
+    {
+        TargetEntry *te = list_nth_node(TargetEntry, a->set->targetList, i);
+        TargetEntry *hot = list_nth_node(TargetEntry, a->hot->targetList, i);
+        Var *v = (Var *) te->expr;
+
+        if (te->resjunk || hot->resjunk || !IsA(hot->expr, Var) ||
+            !IsA(v, Var) || v->varno != 1 || v->varattno != i+1 || v->varlevelsup)
+            return;
+    }
+    outer = makeNode(Query);
+    outer->commandType = CMD_SELECT;
+    for (int i = 0; i < width; ++i)
+    {
+        TargetEntry *te = list_nth_node(TargetEntry, a->set->targetList, i);
+        Var *v = (Var *) te->expr;
+        Expr *value;
+
+        if (selected[i])
+        {
+            ++pos;
+            te->resno = pos;
+            v->varattno = v->varattnosyn = pos;
+            list_nth_node(TargetEntry, a->hot->targetList, i)->resno = pos;
+            list_nth_node(TargetEntry, a->cold->targetList, i)->resno = pos;
+            value = (Expr *) copyObject(v);
+        }
+        else
+            value = (Expr *) makeNullConst(v->vartype, v->vartypmod, v->varcollid);
+        outer->targetList = lappend(outer->targetList,
+                                    makeTargetEntry(value, i+1, te->resname, false));
+    }
+    a->hot->targetList = selected_items(a->hot->targetList, selected);
+    a->cold->targetList = selected_items(a->cold->targetList, selected);
+    a->set->targetList = selected_items(a->set->targetList, selected);
+    a->op->colTypes = selected_items(a->op->colTypes, selected);
+    a->op->colTypmods = selected_items(a->op->colTypmods, selected);
+    a->op->colCollations = selected_items(a->op->colCollations, selected);
+    left->eref->colnames = selected_items(left->eref->colnames, selected);
+    right->eref->colnames = selected_items(right->eref->colnames, selected);
+
+    state = make_parsestate(NULL);
+    item = addRangeTableEntryForSubquery(state, a->set, makeAlias("__sc_columns", NIL),
+                                        false, true);
+    outer->rtable = list_make1(item->p_rte);
+    ref = makeNode(RangeTblRef);
+    ref->rtindex = 1;
+    outer->jointree = makeFromExpr(list_make1(ref), NULL);
+    a->view->subquery = outer;
+    free_parsestate(state);
+}
+
+/* Describe only the selected columns to FunctionScan. */
 static void
 project_rows(Archive *a)
 {
@@ -1346,6 +1429,8 @@ project_rows(Archive *a)
      * Keep both inputs and their indexes, discard the old alias mapping. */
     a->cold->jointree->fromlist = list_make2(join->larg, join->rarg);
     a->cold->rtable = list_truncate(a->cold->rtable, 2);
+    if (count < width)
+        narrow_union(a, selected, width);
 }
 
 static PlannedStmt *

@@ -36,6 +36,7 @@ def check(source, restored, directory):
         CALL sensor_compress.configure_device_index('events','device',true);
         SELECT sensor_compress.backfill_device_index('events',2);
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.0';
+        ALTER EXTENSION sensor_compress UPDATE TO '1.8.1';
         """)
     digest = "SELECT md5(record_send(t)) FROM events_all AS t ORDER BY 1;"
     expected = sample.psql(source, digest.replace("events_all", "expected"))
