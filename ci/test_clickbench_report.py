@@ -19,7 +19,7 @@ def archived():
 
 class ClickBenchReportTest(unittest.TestCase):
     def test_published_tables(self):
-        for version in ("1.6.1", "1.7.0"):
+        for version in ("1.6.1", "1.7.0", "1.8.0"):
             with self.subTest(version=version):
                 folder = ROOT / "docs" / version / "benchmarks"
                 raw = (folder / "click.json.gz").read_bytes()
@@ -35,6 +35,39 @@ class ClickBenchReportTest(unittest.TestCase):
                 for row in summary.splitlines():
                     if row.startswith("| Q") or row.startswith("| **Sum"):
                         self.assertIn(row.replace("Sum of medians", "合计"), report)
+
+    def test_text_scan_evidence(self):
+        folder = ROOT / "docs/1.8.0/benchmarks"
+        raw = gzip.decompress((folder / "compare.json.gz").read_bytes())
+        versions = json.loads(raw)
+        current = json.loads(gzip.decompress((folder / "click.json.gz").read_bytes()))
+        self.assertEqual(versions["previous"]["version"], "1.7.0")
+        self.assertEqual(versions["archive"]["version"], "1.8.0")
+        for key in ("module_sha256", "block_digest", "total_bytes"):
+            self.assertEqual(versions["archive"][key], current["archive"][key])
+        self.assertEqual(versions["row_digest"], current["row_digest"])
+        self.assertEqual(versions["previous"]["total_bytes"], versions["archive"]["total_bytes"])
+        summary = render(versions, "f" * 40)
+        report = (folder / "README.md").read_text(encoding="utf8")
+        for row in summary.splitlines():
+            if row.startswith("| Q") or row.startswith("| **Sum"):
+                self.assertIn(row.replace("Sum of medians", "合计"), report)
+        metrics = versions["queries"][23]["scan_metrics"]
+        self.assertEqual(len(metrics["previous"]["columns"]), 105)
+        self.assertEqual(sum(c["decoded"] for c in metrics["previous"]["columns"].values()), 2310)
+        self.assertEqual(metrics["on"]["skipped_columns"], 2288)
+        cases = [
+            lambda d: d["previous"].update(block_digest="different"),
+            lambda d: d["queries"][4]["scan_metrics"]["on"].update(emitted_fields=10500000),
+            lambda d: d["queries"][22]["scan_metrics"]["on"]["columns"]["10"].update(restored=100000),
+            lambda d: d["queries"][23]["scan_metrics"]["on"].update(skipped_columns=0),
+            lambda d: d["queries"][30].pop("scan_metrics"),
+        ]
+        for corrupt in cases:
+            data = json.loads(raw)
+            corrupt(data)
+            with self.subTest(corrupt=corrupt), self.assertRaises(ValueError):
+                render(data, "f" * 40)
 
     def test_on_demand_evidence(self):
         raw = gzip.decompress((ROOT / "docs/1.7.0/benchmarks/click.json.gz").read_bytes())
@@ -105,6 +138,7 @@ class ClickBenchReportTest(unittest.TestCase):
                          "workflow_dispatch:")
         self.assertIn("--suite clickbench --rounds 9 --serial", click)
         self.assertIn("--include-on-demand", click)
+        self.assertIn("--profile-scans", click)
         self.assertNotIn("secrets.", click)
         self.assertNotIn("id-token:", click)
         self.assertFalse((workflows / "aliyun-benchmark.yml").exists())

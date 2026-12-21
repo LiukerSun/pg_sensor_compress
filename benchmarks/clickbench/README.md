@@ -1,12 +1,12 @@
 # ClickBench 复现手册
 
-[1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
+[1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
 ## GitHub Actions 手动运行
 
 [ClickBench 工作流](../../.github/workflows/clickbench.yml)进入默认分支后，打开 **Actions → ClickBench → Run workflow**，选择待测分支。普通 PR、推送和发版不会启动基准。工作流只需要仓库读取权限，在 GitHub 托管的 Linux 运行器上创建临时 PostgreSQL 18 容器。无需云服务器、数据库密码或业务快照。
 
-每次用待测提交生成并安装 Debian 包，核对固定输入的 SHA-256。取 10 万行、105 列样本，执行全部 43 条查询。每组保持独立会话，关闭并行，先预热一次，再交错计时九轮。1.7.0 工作流比较原生 PG、关闭统计读取、默认预计算和按需计算。关闭和开启统计读取的两组共用一份预计算归档。按需组使用独立数据库，归档时不生成列统计，查询优化保持开启。Q31 的 LIMIT 边界存在并列，额外核对全部有序分组。
+每次用待测提交生成并安装 Debian 包，核对固定输入的 SHA-256。取 10 万行、105 列样本，执行全部 43 条查询。每组保持独立会话，关闭并行，先预热一次，再交错计时九轮。1.8.0 工作流比较原生 PG、关闭统计读取、默认预计算和按需计算。关闭和开启统计读取的两组共用一份预计算归档。按需组使用独立数据库，归档时不生成列统计，查询优化保持开启。Q31 的 LIMIT 边界存在并列，额外核对全部有序分组。
 
 运行摘要列出各查询耗时中位数、各组中位数之和及存储节省比例。下载 `clickbench-*` 产物获取 `sample.json`、`report.md` 和 `SHA256SUMS`，保留 14 天。样本用于开发对比，不提交官方排行榜。共享运行器速度有波动，结果不作为发版门槛。
 
@@ -26,13 +26,15 @@ work=$(mktemp -d)
 cd "$work"
 sample="$src/benchmarks/clickbench/sample.py"
 python3 "$sample" --prepare
-python3 "$sample" --suite clickbench --rounds 9 --serial --include-on-demand \
-    --candidate-version 1.7.0 --output sample.json
+python3 "$sample" --suite clickbench --rounds 9 --serial --include-on-demand --profile-scans \
+    --candidate-version 1.8.0 --output sample.json
 ```
 
 脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。
 
-`--include-on-demand` 要求两份归档的块范围、行数和压缩内容摘要相同。计时后复查 Q1、Q3、Q4、Q7 的列读取。四组共 1,548 次计时和 172 次首次访问。复算报告会检查每组结果、统计字节和解码计数。验证旧版时去掉此参数并传入对应版本。
+`--include-on-demand` 要求两份归档的块范围、行数和压缩内容摘要相同。计时后复查 Q1、Q3、Q4、Q7 的列读取。四组共 1,548 次计时和 172 次首次访问。复算报告会检查每组结果、统计字节和解码计数。验证旧版时去掉 `--include-on-demand` 和 `--profile-scans` 并传入对应版本。
+
+`--profile-scans` 在所有正式计时结束后，仅回放 ClickBench Q5、Q11、Q13、Q21～Q25、Q31、Q34 各一次。计时阶段关闭解码缓存和内部计时，回放阶段开启内部计时并复核结果摘要。默认组和按需组的列计数及分阶段耗时保存在各查询的 `scan_metrics` 中。用 `--compare` 比较 1.7.0 与 1.8.0 时还会检查两版压缩块的摘要并记录旧版计数。
 
 在独占的本地 Linux 实例上追加 `--sample-memory` 可复现 [1.7.0 的内存采样](../../docs/1.7.0/benchmarks/README.md#短时并发内存)。脚本与服务器需共享 PID 命名空间，执行账户需能够读取服务器进程的 `/proc/<pid>/smaps_rollup`。先结束串行计时，再分别用四个连接并发执行 Q3、Q4 各九轮。该选项不在 GitHub 工作流中自动开启。
 
@@ -71,7 +73,7 @@ build_archive_module() {
     mkdir -p "$dir/extension"
     git -C "$src" archive "$ref" Makefile '*.c' '*.h' sensor_compress.control 'sensor_compress--*.sql' |
         tar -xf - -C "$dir/extension"
-    make -C "$dir/extension" PG_CONFIG=pg_config with_llvm=no PG_CFLAGS="-g -Og" -j3
+    make -C "$dir/extension" PG_CONFIG=pg_config with_llvm=no -j3
     python3 - "$dir" <<'PY'
 from pathlib import Path
 import sys
@@ -81,10 +83,11 @@ control.write_text(control.read_text().replace("$libdir/sensor_compress",
                    (directory / "sensor_compress").as_posix()))
 PY
 }
-build_archive_module v1.3.3 "$work/baseline"
-build_archive_module v1.4.9 "$work/candidate"
+build_archive_module v1.7.0 "$work/baseline"
+build_archive_module HEAD "$work/candidate"  # 已提交的 1.8.0 版本
 python3 "$sample" --compare "$work/baseline" --candidate-dir "$work/candidate" \
-    --rounds 9 --output comparison.json
+    --baseline-version 1.7.0 --candidate-version 1.8.0 \
+    --suite clickbench --rounds 9 --serial --profile-scans --output compare.json
 ```
 
 脚本只在创建扩展的连接设置 `extension_control_path`。记录实际 `extversion` 和 C 函数的 `probin`，并校验独立目录中的模块绝对路径和 SHA-256。可对同一 SQL 版本的不同模块做比较。仅在候选构建使用旧式行数组载荷时加 `--profile-decoder`，单独预热并测量解压字节、还原数组、逐行计数三条累计耗时，结果在 `decoder_ms`。

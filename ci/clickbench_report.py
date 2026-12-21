@@ -8,7 +8,7 @@ from statistics import median
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
-from clickbench.sample import HASHES, REV, ROWS, STATS
+from clickbench.sample import HASHES, REV, ROWS, SCAN_QUERIES, STATS
 from process_memory import simultaneous_peak
 
 
@@ -32,6 +32,43 @@ def verify_paths(query, blocks):
               and all(c["requests"] == blocks and c["decoded"] == blocks
                       for c in metrics["columns"].values()),
               f"Q{number} unexpected {arm} block reads")
+
+
+def verify_scans(data):
+    blocks = data["archive"]["blocks"]
+    modes = {"on"} | ({"demand", "previous"} & data.keys())
+    widths = {5: 1, 11: 2, 13: 1, 21: 1, 22: 2, 23: 4, 24: 105, 25: 2, 31: 5, 34: 1}
+    # Non-null columns used only after the predicate, in source column order.
+    late = {11: ("10",), 23: ("10",), 25: ("5",), 31: ("8", "16", "21", "39")}
+    for number in SCAN_QUERIES:
+        samples = data["queries"][number - 1].get("scan_metrics", {})
+        check(set(samples) == modes, f"Q{number} missing scan metrics")
+        for mode, m in samples.items():
+            columns = m["columns"]
+            check(m["blocks"] == blocks and m["hits"] == 0 and
+                  all(v["decoded"] == v["requests"] > 0 for v in columns.values()) and
+                  all(m["timing_ns"][phase] >= 0 for phase in
+                      ("slice", "decompress", "restore", "filter", "emit")),
+                  f"Q{number} invalid {mode} scan counters")
+            if mode == "previous":
+                continue
+            rows = m["emitted_rows"]
+            check(m["projected_blocks"] == blocks and
+                  m["emitted_fields"] == rows * widths[number],
+                  f"Q{number} unexpected {mode} projection")
+            if number in (5, 34):
+                check(rows == ROWS, f"Q{number} incomplete scan")
+            else:
+                check(m["filter_input_rows"] == ROWS and m["filter_output_rows"] == rows,
+                      f"Q{number} incomplete text filter")
+            if number == 24:
+                check(rows == 0 and m["empty_blocks"] == blocks and
+                      set(columns) == {"14"} and columns["14"]["decoded"] == blocks and
+                      m["skipped_columns"] == 104 * blocks, f"Q24 {mode} read unnecessary fields")
+            if number in late:
+                check(0 < rows < ROWS and all(c in columns and columns[c]["restored"] == rows
+                                              for c in late[number]),
+                      f"Q{number} {mode} restored rejected rows")
 
 
 def archive_summary(data):
@@ -78,14 +115,22 @@ def render(data, commit):
     check(data["suite"] == "clickbench" and data["revision"] == REV
           and data["input_sha256"] == HASHES["hits.tsv"] and data["rows"] == ROWS,
           "Unexpected ClickBench dataset")
-    check(data["serial"] and data["toggle"] == STATS and data["rounds"] == 9
+    previous = data.get("previous")
+    check(data["serial"] and data["toggle"] == (None if previous else STATS) and data["rounds"] == 9
           and data["warmup"] == 1, "Unexpected measurement settings")
     demand = "demand" in data
     arms = ARMS + ("demand",) if demand else ARMS
+    if previous:
+        check(not demand and previous["block_digest"] == data["archive"]["block_digest"] and
+              previous["blocks"] == data["archive"]["blocks"] > 0 and
+              previous["module"] != data["archive"]["module"], "Invalid version comparison")
+        arms = ("plain", "previous", "on")
     pids = data["backend_pids"]
     check(pids == data["final_backend_pids"] and set(pids) == set(arms)
           and len(set(pids.values())) == len(arms), "Session mismatch")
     check([q["id"] for q in data["queries"]] == list(range(1, 44)), "Incomplete query set")
+    if any("scan_metrics" in q for q in data["queries"]):
+        verify_scans(data)
     totals = {arm: 0.0 for arm in arms}
     lines = []
     for query in data["queries"]:
@@ -120,15 +165,19 @@ def render(data, commit):
           "Storage mismatch")
     version = data["archive"]["version"]
     labels = "| Median (ms) | Native PG | Archive, stats off | Archive, stats on |"
+    details = "Stats off and on share a precomputed archive."
     if demand:
         labels += " On demand |"
+    if previous:
+        labels = f"| Median (ms) | Native PG | {previous['version']} | {version} |"
+        details = "The two versions use identical compressed data and separate libraries."
     return "\n".join([
         "# ClickBench · PostgreSQL 18",
         "",
         f"Commit `{commit}` · sensor_compress {version} · {ROWS:,} rows · 43 queries",
         "",
         "Each configuration used a persistent session, one warm-up and nine timed rounds. "
-        "All timed queries ran serially. Stats off and on share a precomputed archive.",
+        f"All timed queries ran serially. {details}",
         "",
         f"Storage savings {data['space_saved']:.2%} "
         f"({plain / 2**20:.2f} MiB native, {archive / 2**20:.2f} MiB archived).",

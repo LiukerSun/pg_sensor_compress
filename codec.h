@@ -20,6 +20,10 @@
 #define SC_MAX_FILTERS 16
 #define SC_IS_NULL 6
 #define SC_IS_NOT_NULL 7
+/* For these strategies the third word indexes a separate text[] argument. */
+#define SC_TEXT_NE 8
+#define SC_TEXT_LIKE 9
+#define SC_TEXT_NOT_LIKE 10
 static inline bool
 sc_integer_type(Oid type)
 {
