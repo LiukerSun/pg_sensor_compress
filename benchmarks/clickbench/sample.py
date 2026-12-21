@@ -67,7 +67,7 @@ def prepare():
 PSQL = ["psql", "-Xwqt", "--csv", "-v", "ON_ERROR_STOP=1", "-d"]
 STATS = "sensor_compress.enable_archive_stats"
 WIDTHS = (1, 3, 10, 105)
-SCAN_QUERIES = (5, 11, 13, 21, 22, 23, 24, 25, 31, 34)
+SCAN_QUERIES = (5, 6, 11, 13, 17, 18, 19, 21, 22, 23, 24, 25, 31, 34, 35)
 
 
 def psql(db, sql):

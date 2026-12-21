@@ -22,6 +22,85 @@ DO $$ BEGIN
     ASSERT (sensor_compress.archive_metrics(true)->>'filter_blocks')::int=0;
 END $$;
 ALTER EXTENSION sensor_compress UPDATE TO '1.8.0';
+CREATE TEMP TABLE stories(ts int, title text, url varchar(32), phrase text, body text);
+INSERT INTO stories VALUES
+    (0,'读数0','ok0','','discard'),
+    (1,'读数1','ok1','red',repeat('a',126)),
+    (2,'other','ok2','green','discard'),
+    (3,'读数3','skip','red','discard'),
+    (4,'读数4','ok4','blue',repeat('b',127)),
+    (5,NULL,'ok5','blue',''),
+    (6,'读数6',NULL,'red',repeat('水',600)),
+    (7,'读数7','ok7',NULL,NULL);
+CREATE TEMP TABLE stories_ref AS TABLE stories;
+CALL sensor_compress.configure_archive('stories','ts',0,60,'s');
+DO $$ BEGIN ASSERT sensor_compress.compress_expired('stories')=8; END $$;
+ALTER EXTENSION sensor_compress UPDATE TO '1.8.1';
+
+-- Visit phrase, title and url in a different order from the SQL and disk.
+-- Keep source row numbers when a later filter drops more rows.
+DO $$ DECLARE m jsonb; got text[]; expected text[]; BEGIN
+    PERFORM sensor_compress.archive_metrics(true);
+    SELECT array_agg(title||url||phrase||body ORDER BY ts) INTO got FROM stories_all
+        WHERE url NOT LIKE 'sk%' AND title LIKE '读数_' AND phrase <> '';
+    ASSERT got=ARRAY['读数1ok1red'||repeat('a',126),'读数4ok4blue'||repeat('b',127)];
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m#>>'{columns,4,restored}')::int=7 AND (m#>>'{columns,2,restored}')::int=5
+       AND (m#>>'{columns,3,restored}')::int=3 AND (m#>>'{columns,5,restored}')::int=2
+       AND (m->>'filter_output_rows')::int=2 AND (m->>'filter_columns')::int=3,m::text;
+    SELECT array_agg(title ORDER BY ts) INTO got FROM stories_all
+        WHERE title LIKE '读数_' AND ts BETWEEN 2 AND 6 AND url IS NOT NULL;
+    ASSERT got=ARRAY['读数3','读数4'];
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m#>>'{columns,1,restored}')::int=7 AND (m#>>'{columns,2,restored}')::int=3
+       AND (m->>'filter_columns')::int=3,m::text;
+    SET LOCAL sensor_compress.enable_archive_cache=on;
+    SELECT array_agg(body ORDER BY ts) INTO expected FROM stories_ref;
+    FOR i IN 1..3 LOOP
+        SELECT array_agg(body ORDER BY ts) INTO got FROM stories_all;
+        ASSERT got IS NOT DISTINCT FROM expected;
+    END LOOP;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m#>>'{columns,5,in_place}')::int>=4 AND (m->>'hits')::int>0,m::text;
+    -- Full-vector hits may be mixed with sparsely decoded predicate columns.
+    FOR i IN 1..3 LOOP
+        SELECT array_agg(title||url||phrase||body ORDER BY ts) INTO got FROM stories_all
+            WHERE url NOT LIKE 'sk%' AND title LIKE '读数_' AND phrase <> '';
+        ASSERT got=ARRAY['读数1ok1red'||repeat('a',126),'读数4ok4blue'||repeat('b',127)];
+        SELECT array_agg(url::text ORDER BY ts) INTO got FROM stories_all;
+        ASSERT got IS NOT DISTINCT FROM (SELECT array_agg(url::text ORDER BY ts) FROM stories_ref);
+    END LOOP;
+    SET LOCAL sensor_compress.enable_archive_cache=off;
+END $$;
+
+-- A dropped source column, SQL aliases, hot rows, GROUP BY, DISTINCT,
+-- window partitions and a sort key outside the SELECT list.
+CREATE TEMP TABLE groups_src(ts int, removed int, firstcol text, n int, lastcol varchar(30));
+ALTER TABLE groups_src DROP COLUMN removed;
+INSERT INTO groups_src SELECT i,'k'||(i%4),i%5,'v'||(i%3) FROM generate_series(1,30) i;
+CREATE TEMP TABLE groups_ref AS TABLE groups_src;
+CALL sensor_compress.configure_archive('groups_src','ts',0,10,'s');
+DO $$ BEGIN ASSERT sensor_compress.compress_expired('groups_src')=30; END $$;
+INSERT INTO groups_src VALUES(NULL,'k1',1,'v1');
+INSERT INTO groups_ref TABLE groups_src;
+DO $$ DECLARE stmt text; got text[]; want text[]; r record; plan jsonb; BEGIN
+    EXECUTE 'EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON)
+             SELECT lastcol,count(*) FROM groups_src_all GROUP BY lastcol' INTO plan;
+    ASSERT jsonb_array_length(jsonb_path_query_first(plan,
+        '$.** ? (@."Node Type" == "Nested Loop")."Output"'))=1,plan::text;
+    FOREACH stmt IN ARRAY ARRAY[
+        'SELECT b,count(DISTINCT d) FROM %s AS g(a,b,c,d) GROUP BY b ORDER BY b',
+        'SELECT lastcol,count(*) FROM %s GROUP BY lastcol ORDER BY lastcol',
+        'SELECT DISTINCT n,lastcol FROM %s ORDER BY n,lastcol',
+        'SELECT lastcol FROM %s WHERE firstcol <> ''k2'' ORDER BY ts LIMIT 12',
+        'SELECT lastcol,row_number() OVER (PARTITION BY n ORDER BY ts) FROM %s ORDER BY ts',
+        'SELECT count(*) FILTER (WHERE lastcol LIKE ''v1'') FROM %s'] LOOP
+        got:=NULL; want:=NULL;
+        FOR r IN EXECUTE format(stmt,'groups_src_all') LOOP got:=array_append(got,r::text); END LOOP;
+        FOR r IN EXECUTE format(stmt,'groups_ref') LOOP want:=array_append(want,r::text); END LOOP;
+        ASSERT got IS NOT DISTINCT FROM want,stmt;
+    END LOOP;
+END $$;
 
 -- The stored view stays bound to the old reader. Only the planned scan
 -- receives a compact descriptor. Validate both matched and empty blocks.
