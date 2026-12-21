@@ -37,6 +37,7 @@ def check(source, restored, directory):
         SELECT sensor_compress.backfill_device_index('events',2);
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.0';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.1';
+        ALTER EXTENSION sensor_compress UPDATE TO '1.8.2';
         """)
     digest = "SELECT md5(record_send(t)) FROM events_all AS t ORDER BY 1;"
     expected = sample.psql(source, digest.replace("events_all", "expected"))
@@ -102,8 +103,22 @@ def check(source, restored, directory):
             GRANT SELECT ON events_all TO {role};
             SELECT sensor_compress.archive_metrics(true);
             SET LOCAL ROLE {role};""")
-        if reader.execute(aggregate) != writer.execute(aggregate):
-            raise ValueError("View-only aggregate returned different data")
+        for function, query in (
+            ("_archive_aggregate_rows", aggregate),
+            ("_archive_integer_totals", "SELECT count(*),sum(device),avg(device) FROM events_all;"),
+        ):
+            plan = "EXPLAIN (VERBOSE, COSTS OFF) " + query
+            if function.encode() not in reader.execute(plan):
+                raise ValueError(f"Expected {function} after restore")
+            if reader.execute(query) != writer.execute(query):
+                raise ValueError(f"View-only {function} returned different data")
+            reader.execute(f"""RESET ROLE;
+                REVOKE EXECUTE ON FUNCTION sensor_compress.{function}(
+                    bytea,anyarray,integer,bytea,boolean) FROM PUBLIC;
+                SET LOCAL ROLE {role};""")
+            if (function.encode() in reader.execute(plan)
+                    or reader.execute(query) != writer.execute(query)):
+                raise ValueError(f"Privilege fallback failed for {function}")
         text_query = "SELECT ts,amount FROM events_all WHERE r LIKE '%a%' AND r <> '' ORDER BY ts;"
         if reader.execute(text_query) != sample.psql(source, text_query.replace("events_all", "expected")):
             raise ValueError("View-only filtered projection changed after restore")

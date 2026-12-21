@@ -19,7 +19,7 @@ def archived():
 
 class ClickBenchReportTest(unittest.TestCase):
     def test_published_tables(self):
-        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1"):
+        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2"):
             with self.subTest(version=version):
                 folder = ROOT / "docs" / version / "benchmarks"
                 raw = (folder / "click.json.gz").read_bytes()
@@ -36,15 +36,17 @@ class ClickBenchReportTest(unittest.TestCase):
                     if row.startswith("| Q") or row.startswith("| **Sum"):
                         self.assertIn(row.replace("Sum of medians", "合计"), report)
 
-    def check_version_comparison(self, previous, version):
+    def check_version_comparison(self, previous, version, *, on_demand=False):
         folder = ROOT / "docs" / version / "benchmarks"
-        raw = gzip.decompress((folder / "compare.json.gz").read_bytes())
+        name = "demand.json.gz" if on_demand else "compare.json.gz"
+        raw = gzip.decompress((folder / name).read_bytes())
         versions = json.loads(raw)
         current = json.loads(gzip.decompress((folder / "click.json.gz").read_bytes()))
+        self.assertEqual(versions.get("compare_on_demand", False), on_demand)
         self.assertEqual(versions["previous"]["version"], previous)
         self.assertEqual(versions["archive"]["version"], version)
-        for key in ("module_sha256", "block_digest", "total_bytes"):
-            self.assertEqual(versions["archive"][key], current["archive"][key])
+        for key in ("module_sha256", "block_digest", "total_bytes", "metadata_bytes"):
+            self.assertEqual(versions["archive"][key], current["demand" if on_demand else "archive"][key])
         self.assertEqual(versions["row_digest"], current["row_digest"])
         self.assertEqual(versions["previous"]["total_bytes"], versions["archive"]["total_bytes"])
         summary = render(versions, "f" * 40)
@@ -53,6 +55,30 @@ class ClickBenchReportTest(unittest.TestCase):
             if row.startswith("| Q") or row.startswith("| **Sum"):
                 self.assertIn(row.replace("Sum of medians", "合计"), report)
         return raw, versions
+
+    def test_integer_aggregate_evidence(self):
+        _, default = self.check_version_comparison("1.8.1", "1.8.2")
+        raw, demand = self.check_version_comparison("1.8.1", "1.8.2", on_demand=True)
+        self.assertEqual(default["previous"]["module_sha256"], demand["previous"]["module_sha256"])
+        for i, fields in [(2, 88), (3, 44)]:
+            metrics = demand["queries"][i]["aggregate_metrics"]
+            self.assertEqual(metrics["previous"]["emitted_fields"], 10500000)
+            self.assertEqual(metrics["on"]["emitted_fields"], fields)
+            self.assertEqual(default["queries"][i]["aggregate_metrics"]["on"]["placeholders"], 22)
+        cases = [
+            lambda d: d["archive"].update(metadata_bytes=1),
+            lambda d: d.update(compare_on_demand=False),
+            lambda d: d["queries"][2]["aggregate_metrics"]["on"].update(emitted_fields=10500000),
+            lambda d: d["queries"][3]["aggregate_metrics"]["on"].update(summarized_rows=1),
+            lambda d: d["queries"][2]["aggregate_metrics"]["on"]["timing_ns"].pop("aggregate"),
+            lambda d: d["queries"][3]["aggregate_plans"].pop("previous"),
+            lambda d: d["queries"][3]["aggregate_metrics"]["previous"].update(emitted_rows=22),
+        ]
+        for corrupt in cases:
+            data = json.loads(raw)
+            corrupt(data)
+            with self.subTest(corrupt=corrupt), self.assertRaises(ValueError):
+                render(data, "f" * 40)
 
     def test_predicate_and_group_scans(self):
         raw, versions = self.check_version_comparison("1.8.0", "1.8.1")

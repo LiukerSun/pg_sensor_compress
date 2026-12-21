@@ -9,6 +9,7 @@
 #include "access/xact.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_type_d.h"
+#include "common/int.h"
 #include "lib/ilist.h"
 #include "libpq/pqformat.h"
 #include "mb/pg_wchar.h"
@@ -22,6 +23,7 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/numeric.h"
 #include "utils/typcache.h"
 #include "codec.h"
 
@@ -30,6 +32,8 @@ PG_FUNCTION_INFO_V1(sc_binary_size);
 PG_FUNCTION_INFO_V1(sc_column_encode);
 PG_FUNCTION_INFO_V1(sc_archive_rows);
 PG_FUNCTION_INFO_V1(sc_archive_project);
+PG_FUNCTION_INFO_V1(sc_archive_aggregate_rows);
+PG_FUNCTION_INFO_V1(sc_archive_integer_totals);
 PG_FUNCTION_INFO_V1(sc_archive_key);
 PG_FUNCTION_INFO_V1(sc_archive_metrics);
 PG_FUNCTION_INFO_V1(sc_archive_cache_clear);
@@ -57,7 +61,7 @@ typedef struct
 {
     uint64 blocks, headers, legacy, full, placeholders, external;
     uint64 filtered, scanned, selected, empty, skipped, filter_columns, filter_ns;
-    uint64 projected, emitted, output_columns;
+    uint64 projected, emitted, output_columns, summarized, aggregate_ns;
     uint64 hits, misses, bypasses, evictions, invalidations, reused;
     uint64 size_ns, encode_ns, compress_ns, decompress_ns, restore_ns, emit_ns;
     uint64 slice_ns, lookup_ns, compare_ns, comparisons;
@@ -936,9 +940,75 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     return v;
 }
 
+/* One transition per selected integer column. Keep common sums in int64.
+ * Flush to PostgreSQL numeric before overflow, including for INT64_MIN.
+ * The final SUM cast and AVG division still belong to PostgreSQL. */
+typedef struct
+{
+    int32 count;
+    int64 sum;
+    Numeric carry;
+} IntegerTotal;
+
+static Numeric
+exact_sum(IntegerTotal *t)
+{
+    Numeric chunk = int64_to_numeric(t->sum);
+    Numeric result;
+
+    if (!t->carry)
+        return chunk;
+    result = numeric_add_opt_error(t->carry, chunk, NULL);
+    pfree(t->carry);
+    pfree(chunk);
+    return result;
+}
+
+static inline void
+add_integer(IntegerTotal *t, int64 value)
+{
+    int64 sum;
+
+    ++t->count;
+    if (unlikely(pg_add_s64_overflow(t->sum, value, &sum)))
+    {
+        t->carry = exact_sum(t);
+        t->sum = value;
+    }
+    else
+        t->sum = sum;
+}
+
+static void
+emit_totals(ReturnSetInfo *rs, IntegerTotal *totals, int n)
+{
+    int width = rs->setDesc->natts;
+    Datum *values = palloc0(width * sizeof(Datum));
+    bool *nulls = palloc0(width * sizeof(bool));
+    instr_time start = timer_start();
+
+    for (int i = 0; i < width; i += 2)
+    {
+        IntegerTotal *t = &totals[i / 2];
+
+        values[i] = Int32GetDatum(t->count);
+        if (t->count)
+            values[i+1] = NumericGetDatum(exact_sum(t));
+        else
+            nulls[i+1] = true;
+    }
+    timer_stop(start, &metrics.aggregate_ns);
+    start = timer_start();
+    tuplestore_putvalues(rs->setResult, rs->setDesc, values, nulls);
+    timer_stop(start, &metrics.emit_ns);
+    metrics.summarized += n;
+    ++metrics.emitted;
+    metrics.output_columns += width;
+}
+
 static void
 legacy_rows(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
-            TupleDesc desc, const int *map)
+            TupleDesc desc, const int *map, IntegerTotal *totals)
 {
     bytea *body = sc_decompress_body("SCB1", payload, MAX_BYTES);
     int len = VARSIZE(body) - VARHDRSZ;
@@ -971,9 +1041,17 @@ legacy_rows(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
         tuple.t_len = HeapTupleHeaderGetDatumLength(tuple.t_data);
         if (map)
         {
-            /* SCB1 always restores the entire row. Pack selected columns
-             * left in source order and leave filtering to the executor. */
+            /* SCB1 always restores the entire row. Reduce integers or pack
+             * the selected columns left for the native executor. */
             heap_deform_tuple(&tuple, desc, values, nulls);
+            if (totals)
+            {
+                for (int i = 0; i < desc->natts; ++i)
+                    if (map[i] >= 0 && !nulls[i])
+                        add_integer(&totals[map[i]],
+                                    ordered_value(TupleDescAttr(desc, i)->atttypid, values[i]));
+                continue;
+            }
             for (int i = 0; i < desc->natts; ++i)
                 if (map[i] >= 0)
                 {
@@ -1078,7 +1156,7 @@ emit_cached(ReturnSetInfo *rs, Vector **vectors, int count, int n,
 static void
 read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
              bytea *mask, bool placeholder, ArrayType *program, ArrayType *bounds,
-             TupleDesc desc, const int *map)
+             TupleDesc desc, const int *map, IntegerTotal *totals)
 {
     int width = desc->natts;
     int header = PREFIX + width * ENTRY;
@@ -1096,15 +1174,15 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     int nf, npred, nread, kept;
     int count = 0;
     instr_time start;
-    Datum *values = palloc0(sizeof(Datum) * width);
-    bool *nulls = palloc(sizeof(bool) * width);
+    Datum *values = palloc0(sizeof(Datum) * rs->setDesc->natts);
+    bool *nulls = palloc(sizeof(bool) * rs->setDesc->natts);
 
-    memset(nulls, true, sizeof(bool) * width);
+    memset(nulls, true, sizeof(bool) * rs->setDesc->natts);
     ++metrics.blocks;
     if (placeholder)
     {
         ++metrics.placeholders;
-        tuplestore_putvalues(rs->setResult, desc, values, nulls);
+        tuplestore_putvalues(rs->setResult, rs->setDesc, values, nulls);
         return;
     }
     if (!supported(desc) || (mask && VARSIZE_ANY_EXHDR(mask) != width))
@@ -1120,7 +1198,7 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     data = VARDATA(directory);
     if (memcmp(data, "SCB1", 4) == 0)
     {
-        legacy_rows(rs, payload, rowtype, expected, desc, map);
+        legacy_rows(rs, payload, rowtype, expected, desc, map, totals);
         return;
     }
     if (VARSIZE(directory) != header + VARHDRSZ || memcmp(data, "SCC1", 4) != 0)
@@ -1201,8 +1279,30 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
                           TupleDescAttr(desc, i), i, n, stats, rows, kept, j < npred);
         /* A cached vector can be reused in a different projection. */
         v->out = map ? map[i] : i;
-        vectors[count++] = v;
         pfree(part);
+        if (totals)
+        {
+            IntegerTotal *t = &totals[v->out];
+
+            Assert(!nf && !v->compact);
+            start = timer_start();
+            for (int r = 0; r < n; ++r)
+            {
+                if ((r & 1023) == 0)
+                    CHECK_FOR_INTERRUPTS();
+                if (!v->nulls[r])
+                    add_integer(t, ordered_value(v->type, v->values[r]));
+            }
+            timer_stop(start, &metrics.aggregate_ns);
+            /* No later tuple references this vector. Keep only the
+             * running totals unless the ordinary cache retains it. */
+            if (v->packed)
+                retain(v);
+            else
+                MemoryContextDelete(v->context);
+            continue;
+        }
+        vectors[count++] = v;
         if (j < npred)
         {
             ++metrics.filter_columns;
@@ -1219,6 +1319,8 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
         if (kept == 0)
             ++metrics.empty;
     }
+    if (totals)
+        return;
     metrics.emitted += kept;
     metrics.output_columns += (uint64) kept * rs->setDesc->natts;
     start = timer_start();
@@ -1260,22 +1362,27 @@ sc_archive_rows(PG_FUNCTION_ARGS)
                  PG_ARGISNULL(7) ? NULL : PG_GETARG_BYTEA_PP(7),
                  !PG_ARGISNULL(8) && PG_GETARG_BOOL(8),
                  PG_NARGS() > 9 && !PG_ARGISNULL(9) ? PG_GETARG_ARRAYTYPE_P(9) : NULL,
-                 NULL, rs->setDesc, NULL);
+                 NULL, rs->setDesc, NULL, NULL);
     MemoryContextSwitchTo(old);
     MemoryContextDelete(scratch);
     PG_RETURN_NULL();
 }
 
+typedef enum { PROJECT_ROWS, AGGREGATE_ROWS, INTEGER_TOTALS } ProjectionKind;
+
 /* SETOF record can also be called directly. Match every output slot
  * against the real composite type before constructing even one tuple. */
-Datum
-sc_archive_project(PG_FUNCTION_ARGS)
+static Datum
+projected_rows(FunctionCallInfo fcinfo, ProjectionKind kind)
 {
     ReturnSetInfo *rs = (ReturnSetInfo *) fcinfo->resultinfo;
     Oid rowtype = get_element_type(get_fn_expr_argtype(fcinfo->flinfo, 1));
     MemoryContext scratch, old;
     TupleDesc source;
     bytea *mask;
+    bool aggregate = kind != PROJECT_ROWS;
+    bool covered = aggregate && !PG_ARGISNULL(4) && PG_GETARG_BOOL(4);
+    IntegerTotal *totals = NULL;
     int *map;
     int count = 0;
 
@@ -1301,6 +1408,20 @@ sc_archive_project(PG_FUNCTION_ARGS)
         if (VARDATA_ANY(mask)[i] != 1 || count >= rs->setDesc->natts)
             sc_corrupt();
         out = TupleDescAttr(rs->setDesc, count);
+        if (kind == INTEGER_TOTALS)
+        {
+            Form_pg_attribute sum;
+
+            if (in->attisdropped || !sc_integer_type(in->atttypid) ||
+                out->attisdropped || out->atttypid != INT4OID || count+1 >= rs->setDesc->natts)
+                sc_corrupt();
+            sum = TupleDescAttr(rs->setDesc, count+1);
+            if (sum->attisdropped || sum->atttypid != NUMERICOID || sum->atttypmod != -1)
+                sc_corrupt();
+            map[i] = count / 2;
+            count += 2;
+            continue;
+        }
         if (out->attisdropped || out->atttypid != in->atttypid ||
             out->atttypmod != in->atttypmod)
             sc_corrupt();
@@ -1308,14 +1429,40 @@ sc_archive_project(PG_FUNCTION_ARGS)
     }
     if (!count || count != rs->setDesc->natts)
         sc_corrupt();
+    if (kind == INTEGER_TOTALS && !covered)
+        totals = palloc0(sizeof(IntegerTotal) * (count / 2));
     ++metrics.projected;
-    read_columns(rs, PG_GETARG_DATUM(0), rowtype, PG_GETARG_INT32(2),
-                 mask, false, PG_ARGISNULL(4) ? NULL : PG_GETARG_ARRAYTYPE_P(4),
-                 PG_ARGISNULL(5) ? NULL : PG_GETARG_ARRAYTYPE_P(5), source, map);
+    /* Missing statistics can make the coverage expression NULL. Only
+     * true permits skipping the payload. The native aggregate applies any
+     * time bounds itself, so it needs no reader-side filter program. */
+    read_columns(rs, PG_GETARG_DATUM(0), rowtype, PG_GETARG_INT32(2), mask,
+                 covered,
+                 aggregate || PG_ARGISNULL(4) ? NULL : PG_GETARG_ARRAYTYPE_P(4),
+                 aggregate || PG_ARGISNULL(5) ? NULL : PG_GETARG_ARRAYTYPE_P(5), source, map, totals);
+    if (totals)
+        emit_totals(rs, totals, PG_GETARG_INT32(2));
     ReleaseTupleDesc(source);
     MemoryContextSwitchTo(old);
     MemoryContextDelete(scratch);
     PG_RETURN_NULL();
+}
+
+Datum
+sc_archive_project(PG_FUNCTION_ARGS)
+{
+    return projected_rows(fcinfo, PROJECT_ROWS);
+}
+
+Datum
+sc_archive_aggregate_rows(PG_FUNCTION_ARGS)
+{
+    return projected_rows(fcinfo, AGGREGATE_ROWS);
+}
+
+Datum
+sc_archive_integer_totals(PG_FUNCTION_ARGS)
+{
+    return projected_rows(fcinfo, INTEGER_TOTALS);
 }
 
 /* Per-backend counters. Resetting the counters does not flush the cache. */
@@ -1331,7 +1478,7 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         ",\"legacy\":" UINT64_FORMAT ",\"full\":" UINT64_FORMAT
         ",\"placeholders\":" UINT64_FORMAT ",\"external\":" UINT64_FORMAT
         ",\"projected_blocks\":" UINT64_FORMAT ",\"emitted_rows\":" UINT64_FORMAT
-        ",\"emitted_fields\":" UINT64_FORMAT
+        ",\"emitted_fields\":" UINT64_FORMAT ",\"summarized_rows\":" UINT64_FORMAT
         ",\"filter_blocks\":" UINT64_FORMAT ",\"filter_input_rows\":" UINT64_FORMAT
         ",\"filter_output_rows\":" UINT64_FORMAT ",\"empty_blocks\":" UINT64_FORMAT
         ",\"skipped_columns\":" UINT64_FORMAT ",\"filter_columns\":" UINT64_FORMAT
@@ -1346,17 +1493,18 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         "\"size\":" UINT64_FORMAT ",\"encode\":" UINT64_FORMAT
         ",\"compress\":" UINT64_FORMAT ",\"decompress\":" UINT64_FORMAT
         ",\"restore\":" UINT64_FORMAT ",\"emit\":" UINT64_FORMAT
-        ",\"filter\":" UINT64_FORMAT "},\"columns\":{",
+        ",\"filter\":" UINT64_FORMAT ",\"aggregate\":" UINT64_FORMAT "},\"columns\":{",
         metrics.blocks, metrics.headers, metrics.legacy, metrics.full,
         metrics.placeholders, metrics.external, metrics.projected, metrics.emitted,
-        metrics.output_columns, metrics.filtered, metrics.scanned,
+        metrics.output_columns, metrics.summarized, metrics.filtered, metrics.scanned,
         metrics.selected, metrics.empty, metrics.skipped, metrics.filter_columns,
         metrics.hits, metrics.misses,
         metrics.bypasses, metrics.evictions, metrics.invalidations,
         metrics.reused, metrics.comparisons, metrics.tuple_hits, metrics.tuple_builds,
         metrics.tuple_bypasses, used_bytes, entries, metrics.slice_ns, metrics.lookup_ns,
         metrics.compare_ns, metrics.size_ns, metrics.encode_ns,
-        metrics.compress_ns, metrics.decompress_ns, metrics.restore_ns, metrics.emit_ns, metrics.filter_ns);
+        metrics.compress_ns, metrics.decompress_ns, metrics.restore_ns, metrics.emit_ns, metrics.filter_ns,
+        metrics.aggregate_ns);
     for (int i = 0; i < lengthof(metrics.col); ++i)
     {
         ColumnStats *c = &metrics.col[i];
