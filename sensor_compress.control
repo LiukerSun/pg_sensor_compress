@@ -1,5 +1,5 @@
 comment = 'Lossless sensor blocks, MQTT JSON and binary payloads with Zstandard'
-default_version = '1.8.3'
+default_version = '1.8.4'
 module_pathname = '$libdir/sensor_compress'
 relocatable = false
 schema = 'sensor_compress'

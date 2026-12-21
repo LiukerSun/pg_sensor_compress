@@ -8,7 +8,8 @@ from statistics import median
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
-from clickbench.sample import HASHES, INTEGER_FILTER_QUERIES, REV, ROWS, SCAN_QUERIES, STATS
+from clickbench.sample import (HASHES, INTEGER_FILTER_QUERIES, REV, ROWS,
+                              SCAN_QUERIES, STATS, TEXT_EXPRESSION_QUERIES)
 from process_memory import simultaneous_peak
 
 
@@ -108,6 +109,35 @@ def verify_integer_filters(data):
                   m["empty_blocks"] == (blocks if empty else 0) and
                   m["skipped_columns"] == (blocks * 5 if empty else 0),
                   f"Q{number} unexpected {mode} integer filtering")
+
+
+def verify_text_expressions(data):
+    modes = {"on"} | ({"demand", "previous"} & data.keys())
+    for number in TEXT_EXPRESSION_QUERIES:
+        q = data["queries"][number-1]
+        plans, scans = q.get("text_plans", {}), q.get("scan_metrics", {})
+        check(set(plans) == set(scans) == modes, f"Q{number} missing text replay")
+        for mode, m in scans.items():
+            rows = 96947 if number == 29 else 99823
+            check(m["blocks"] == m["filter_blocks"] == data["archive"]["blocks"]
+                  and m["hits"] == 0 and m["filter_input_rows"] == ROWS
+                  and m["filter_output_rows"] == m["emitted_rows"] == rows
+                  and set(m["columns"]) == ({"15"} if number == 29 else {"7", "14"}),
+                  f"Q{number} invalid {mode} input")
+            active = (number == 29 and data["archive" if mode == "on" else mode]["version"] == "1.8.4")
+            plan = plans[mode].get("Plan", {})
+            check(plan.get("Actual Rows") == 0 and any(
+                node.get("Node Type") == "Aggregate" and "count(*)" in node.get("Filter", "")
+                for node in plan_nodes(plan)), f"Q{number} missing grouped HAVING")
+            check(("_archive_regexp_replace" in json.dumps(plan)) == active,
+                  f"Q{number} wrong {mode} expression plan")
+            if active:
+                check(m["regexp_calls"] == rows and 0 < m["regexp_hits"] < rows
+                      and 0 <= m["regexp_bypasses"] <= rows - m["regexp_hits"]
+                      and 0 < m["text_allocated_bytes"] <= 132*1024
+                      and m["timing_ns"]["regexp"] > 0, "Invalid Q29 reuse counters")
+            else:
+                check(m.get("regexp_calls", 0) == 0, f"Unexpected Q{number} text reuse")
 
 
 def verify_scans(data):
@@ -246,10 +276,12 @@ def render(data, commit):
     check(not compare_demand or scans, "Missing on-demand diagnostic replay")
     if scans:
         verify_scans(data)
-    profiled = scans and (data["archive"]["version"] in ("1.8.2", "1.8.3") or plans)
-    shifted = profiled and data["archive"]["version"] == "1.8.3"
+    profiled = scans and (data["archive"]["version"] in ("1.8.2", "1.8.3", "1.8.4") or plans)
+    shifted = profiled and data["archive"]["version"] in ("1.8.3", "1.8.4")
     if shifted:
         verify_integer_filters(data)
+        if data["archive"]["version"] == "1.8.4":
+            verify_text_expressions(data)
     totals = {arm: 0.0 for arm in arms}
     lines = []
     for query in data["queries"]:

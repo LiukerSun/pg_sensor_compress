@@ -43,6 +43,8 @@
 static planner_hook_type previous_planner;
 static set_rel_pathlist_hook_type previous_paths;
 static int parallel_min_blocks;
+static int parallel_max_workers;
+static bool enable_text_reuse = true;
 static bool enable_archive_stats = true;
 static bool enable_projection = true;
 static bool enable_late = true;
@@ -1201,6 +1203,57 @@ bytewise_eq(Oid op, Oid collation)
         get_collation_isdeterministic(collation);
 }
 
+/* Only change direct grouped expressions in the planner's private copy.
+ * Keep the grouping, collation, ordering, HAVING and aggregate machinery
+ * entirely in PostgreSQL. Older installations lack the optional helper. */
+static void
+reuse_text_call(Node *node)
+{
+    Oid types[] = {TEXTOID, TEXTOID, TEXTOID};
+    FuncExpr *fn;
+    Var *input;
+    Oid helper;
+
+    if (!IsA(node, FuncExpr))
+        return;
+    fn = (FuncExpr *) node;
+    if (fn->funcid != F_REGEXP_REPLACE_TEXT_TEXT_TEXT || !IsA(text_arg(linitial(fn->args)), Var) ||
+        !IsA(lsecond(fn->args), Const) || !IsA(lthird(fn->args), Const) ||
+        !OidIsValid(fn->inputcollid) || !get_collation_isdeterministic(fn->inputcollid))
+        return;
+    input = (Var *) text_arg(linitial(fn->args));
+    if (input->varno != 1 || input->varlevelsup || input->varattno <= 0 ||
+        !sc_text_type(input->vartype))
+        return;
+    helper = LookupFuncName(list_make2(makeString("sensor_compress"),
+                                       makeString("_archive_regexp_replace")),
+                            lengthof(types), types, true);
+    if (OidIsValid(helper) &&
+        getExtensionOfObject(ProcedureRelationId, helper) == get_extension_oid("sensor_compress", true) &&
+        object_aclcheck(ProcedureRelationId, fn->funcid, GetUserId(), ACL_EXECUTE) == ACLCHECK_OK &&
+        object_aclcheck(ProcedureRelationId, helper, GetUserId(), ACL_EXECUTE) == ACLCHECK_OK)
+        fn->funcid = helper;
+}
+
+static void
+reuse_group_text(Query *q)
+{
+#if PG_VERSION_NUM >= 180000
+    ListCell *lc;
+    RangeTblEntry *group;
+
+    if (!enable_text_reuse || !q->groupClause || q->groupingSets || q->hasWindowFuncs ||
+        q->hasSubLinks || q->cteList || q->hasTargetSRFs || list_length(q->rtable) != 2)
+        return;
+    group = lsecond_node(RangeTblEntry, q->rtable);
+    /* Bound the number of memo tables even for very wide GROUP BY lists. */
+    if (group->rtekind != RTE_GROUP || list_length(group->groupexprs) > 4)
+        return;
+    foreach(lc, group->groupexprs)
+        reuse_text_call(lfirst(lc));
+#endif
+}
+
 /* Keep the actual operand, including an implicit varchar-to-text cast,
  * for each execution. A device fingerprint cannot prove inequality. */
 static Expr *
@@ -1826,6 +1879,7 @@ archive_planner(Query *parse, const char *text, int options, ParamListInfo param
 
         if (match_archive(candidate, &a))
         {
+            reuse_group_text(candidate);
             project_columns(candidate, &a);
             if (!(enable_archive_stats && candidate->hasAggs && simple_select(candidate) &&
                   rewrite_aggregates(candidate, a)))
@@ -1859,7 +1913,7 @@ archive_paths(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
 
     if (previous_paths)
         previous_paths(root, rel, rti, rte);
-    if (!parallel_min_blocks || !max_parallel_workers_per_gather ||
+    if (!parallel_min_blocks || !parallel_max_workers || !max_parallel_workers_per_gather ||
         rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION ||
         rte->tablesample || !rel->consider_parallel || rel->partial_pathlist ||
         rel->lateral_relids || rel->rel_parallel_workers >= 0 ||
@@ -1886,7 +1940,8 @@ archive_paths(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
         if ((!projected && ((list_length(fn->args) != 9 && list_length(fn->args) != 12) ||
                             strcmp(get_func_name(fn->funcid), "_archive_rows"))) ||
             !IsA(linitial(fn->args), Var) ||
-            get_func_namespace(fn->funcid) != get_namespace_oid("sensor_compress", true))
+            get_func_namespace(fn->funcid) != get_namespace_oid("sensor_compress", true) ||
+            getExtensionOfObject(ProcedureRelationId, fn->funcid) != get_extension_oid("sensor_compress", true))
             continue;
         payload = linitial_node(Var, fn->args);
         if (payload->varno != rti || payload->varattno != 7 || payload->varlevelsup)
@@ -1899,8 +1954,8 @@ archive_paths(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
                 DatumGetBool(((Const *) stub)->constvalue))
                 continue;
         }
-        workers = Min(max_parallel_workers_per_gather, 4);
-        workers = Min(workers, (int) Min(rel->rows / parallel_min_blocks + 1, 4));
+        workers = Min(max_parallel_workers_per_gather, parallel_max_workers);
+        workers = (int) Min(rel->rows / parallel_min_blocks + 1, workers);
         add_partial_path(rel, create_seqscan_path(root, rel, NULL, workers));
         break;
     }
@@ -1916,6 +1971,12 @@ _PG_init(void)
                              NULL, &enable_archive_stats, true, PGC_USERSET,
                              0, NULL, NULL, NULL);
     sc_init_columns();
+    DefineCustomBoolVariable("sensor_compress.enable_archive_text_reuse",
+                             "Reuse repeated built-in text computations within a grouped query.",
+                             NULL, &enable_text_reuse, true, PGC_USERSET, 0, NULL, NULL, NULL);
+    DefineCustomIntVariable("sensor_compress.archive_parallel_max_workers",
+                            "Cap workers on the extra archive scan path (0 disables this path).",
+                            NULL, &parallel_max_workers, 4, 0, 4, PGC_USERSET, 0, NULL, NULL, NULL);
     DefineCustomBoolVariable("sensor_compress.enable_archive_late_materialization",
                              "Select qualifying archive row numbers before decoding output columns.",
                              NULL, &enable_late, true, PGC_USERSET, 0, NULL, NULL, NULL);

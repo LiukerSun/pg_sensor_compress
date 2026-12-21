@@ -39,6 +39,7 @@ def check(source, restored, directory):
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.1';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.2';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
+        ALTER EXTENSION sensor_compress UPDATE TO '1.8.4';
         """)
     digest = "SELECT md5(record_send(t)) FROM events_all AS t ORDER BY 1;"
     expected = sample.psql(source, digest.replace("events_all", "expected"))
@@ -105,6 +106,36 @@ def check(source, restored, directory):
             SELECT sensor_compress.archive_metrics(true);
             SET LOCAL ROLE {role};""")
         shifted = "SELECT sum(device),sum(device+3000000000) FROM events_all;"
+        grouped = "SELECT regexp_replace(r,'a','b'),avg(length(r)),count(*) FROM events_all GROUP BY 1 ORDER BY 1;"
+        explain = "EXPLAIN (VERBOSE, COSTS OFF) " + grouped
+        writer.execute("SET sensor_compress.enable_archive_text_reuse=off;")
+        native_groups = writer.execute(grouped)
+        writer.execute("RESET sensor_compress.enable_archive_text_reuse;")
+        if b"_archive_regexp_replace" not in reader.execute(explain) or reader.execute(grouped) != native_groups:
+            raise ValueError("View-only regexp_replace failed after restore")
+        reader.execute(f"""SAVEPOINT helper_acl;
+            RESET ROLE;
+            REVOKE EXECUTE ON FUNCTION sensor_compress._archive_regexp_replace(text,text,text) FROM PUBLIC;
+            SET LOCAL ROLE {role};""")
+        if b"_archive_regexp_replace" in reader.execute(explain) or reader.execute(grouped) != native_groups:
+            raise ValueError("Privilege fallback failed for regexp_replace")
+        reader.execute("ROLLBACK TO helper_acl; RELEASE helper_acl;")
+        reader.execute(f"""SAVEPOINT builtin_acl;
+            RESET ROLE;
+            REVOKE EXECUTE ON FUNCTION pg_catalog.regexp_replace(text,text,text) FROM PUBLIC;
+            SET LOCAL ROLE {role};
+            DO $$ BEGIN
+                EXECUTE $sql${grouped}$sql$;
+                RAISE EXCEPTION 'Missing privilege check for regexp_replace';
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END $$;
+            DO $$ BEGIN
+                PERFORM sensor_compress._archive_regexp_replace('abc','a','b');
+                RAISE EXCEPTION 'Direct call bypassed original function permissions';
+            EXCEPTION WHEN insufficient_privilege THEN NULL;
+            END $$;
+            ROLLBACK TO builtin_acl;
+            RELEASE builtin_acl;""")
         if (b"_archive_integer_totals" not in reader.execute("EXPLAIN (VERBOSE) " + shifted)
                 or reader.execute(shifted) != writer.execute(shifted)):
             raise ValueError("View-only shared sum failed after upgrade and restore")
