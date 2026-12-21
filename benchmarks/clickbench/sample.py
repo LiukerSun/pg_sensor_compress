@@ -69,6 +69,7 @@ STATS = "sensor_compress.enable_archive_stats"
 WIDTHS = (1, 3, 10, 105)
 SCAN_QUERIES = (5, 6, 11, 13, 17, 18, 19, 21, 22, 23, 24, 25, 31, 34, 35)
 INTEGER_FILTER_QUERIES = (2, 8, 39, 41)
+TEXT_EXPRESSION_QUERIES = (28, 29)
 
 
 def psql(db, sql):
@@ -436,7 +437,7 @@ def profile_scans(report, sessions, lines):
             continue
         conn = sessions[mode]
         conn.execute("SET sensor_compress.enable_archive_timing=on;")
-        for number in SCAN_QUERIES + INTEGER_FILTER_QUERIES:
+        for number in SCAN_QUERIES + INTEGER_FILTER_QUERIES + TEXT_EXPRESSION_QUERIES:
             query = report["queries"][number - 1]
             sql = lines[number - 1].replace(" FROM hits", " FROM hits_all")
             conn.execute("SELECT sensor_compress.archive_metrics(true);")
@@ -445,6 +446,9 @@ def profile_scans(report, sessions, lines):
                 raise ValueError(f"Q{number} {mode} result changed during scan replay")
             query.setdefault("scan_metrics", {})[mode] = json_field(
                 conn, "SELECT sensor_compress.archive_metrics(true);")
+            if number in TEXT_EXPRESSION_QUERIES:
+                query.setdefault("text_plans", {})[mode] = json_field(
+                    conn, "EXPLAIN (ANALYZE, VERBOSE, BUFFERS, SERIALIZE TEXT, FORMAT JSON) " + sql)[0]
 
 
 def run(report, args, plain, archive, extra=None):

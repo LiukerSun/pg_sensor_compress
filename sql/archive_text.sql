@@ -254,5 +254,60 @@ DO $$ DECLARE want int[]; got int[]; BEGIN
         WHERE message LIKE '事件1%' AND category <> '';
     ASSERT got=want;
 END $$;
+-- The archive was created with an older reader, without the optional helpers.
+ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
+DO $$ DECLARE plan jsonb; BEGIN
+    EXECUTE $q$EXPLAIN (VERBOSE, FORMAT JSON) SELECT regexp_replace(firstcol,'k','t'),
+        avg(length(lastcol)) FROM groups_src_all GROUP BY 1$q$ INTO plan;
+    ASSERT plan::text NOT LIKE '%_archive_regexp_replace%';
+END $$;
+ALTER EXTENSION sensor_compress UPDATE TO '1.8.4';
+SET LOCAL sensor_compress.enable_archive_cache=off;
+SET LOCAL sensor_compress.enable_archive_timing=on;
+CREATE TEMP TABLE urls(ts int, link text);
+INSERT INTO urls SELECT i,'https://中文'||(i%3)||'/abc' FROM generate_series(1,60)i;
+INSERT INTO urls VALUES (61,NULL),(62,''),(63,'same'),(64,repeat('x',2048));
+CREATE TEMP TABLE urls_ref AS TABLE urls;
+CALL sensor_compress.configure_archive('urls','ts',0,15,'s',true);
+DO $$ BEGIN ASSERT sensor_compress.compress_expired('urls')=64; END $$;
+INSERT INTO urls VALUES (NULL,'https://中文2/abc');
+INSERT INTO urls_ref TABLE urls;
+DO $$ DECLARE stmt text; got text[]; want text[]; row record; m jsonb; BEGIN
+    stmt:=$q$SELECT regexp_replace(link,'^https?://([^/]+)/.*$','\1') AS domain,
+        avg(length(link)),count(*),min(link) FROM %s WHERE link <> ''
+        GROUP BY 1 HAVING count(*)>0 ORDER BY 1$q$;
+    FOR row IN EXECUTE format(stmt,'urls_ref') LOOP want:=array_append(want,row::text); END LOOP;
+    PERFORM sensor_compress.archive_metrics(true);
+    FOR i IN 1..2 LOOP
+        got:=NULL;
+        FOR row IN EXECUTE format(stmt,'urls_all') LOOP got:=array_append(got,row::text); END LOOP;
+        ASSERT got=want AND cardinality(got)=5;
+        m:=sensor_compress.archive_metrics(true);
+        ASSERT (m->>'regexp_calls')::int=63
+           AND (m->>'regexp_hits')::int>0
+           AND (m->>'regexp_bypasses')::int=1
+           AND (m->>'cache_bytes')::int=0 AND (m->>'text_allocated_bytes')::int>0,m::text;
+    END LOOP;
+    SET LOCAL sensor_compress.enable_archive_text_reuse=off;
+    got:=NULL;
+    FOR row IN EXECUTE format(stmt,'urls_all') LOOP got:=array_append(got,row::text); END LOOP;
+    ASSERT got=want AND (sensor_compress.archive_metrics(true)->>'regexp_calls')::int=0;
+    SET LOCAL sensor_compress.enable_archive_text_reuse=on;
+    -- Direct SQL can vary the regex and replacement between calls.
+    ASSERT (SELECT bool_and(sensor_compress._archive_regexp_replace('abc',a,b)
+           =regexp_replace('abc',a,b)) FROM (VALUES ('a','b'),('b','c'),('a','d')) v(a,b));
+    ASSERT sensor_compress._archive_regexp_replace(NULL,'a','b') IS NULL;
+    BEGIN
+        PERFORM regexp_replace(link,'[','x') FROM urls_all GROUP BY 1;
+        RAISE EXCEPTION 'invalid pattern accepted';
+    EXCEPTION WHEN invalid_regular_expression THEN NULL;
+    END;
+    PERFORM sensor_compress.archive_metrics(true);
+    -- More distinct inputs than slots. Collisions must never reuse the wrong result.
+    ASSERT (SELECT bool_and(sensor_compress._archive_regexp_replace(i::text,'^','x') = 'x'||i)
+            FROM generate_series(1,600) i);
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'regexp_bypasses')::int=344 AND (m->>'regexp_hits')::int=0,m::text;
+END $$;
 ROLLBACK;
 \echo archive text filters and projected rows passed

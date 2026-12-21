@@ -111,14 +111,33 @@ BEGIN
     m:=sensor_compress.archive_metrics(true);
     ASSERT (m->>'tuple_hit_rows')::int=40 AND (m->>'hits')::int=8,m::text;
     ASSERT (m->>'cache_bytes')::bigint<=8192*1024;
+    ASSERT (m->>'cache_limit_bytes')::bigint=8192*1024
+       AND (m->>'cache_peak_bytes')::bigint>=(m->>'cache_bytes')::bigint
+       AND (m->>'tuple_cache_bytes')::bigint>0
+       AND (m->>'cache_bytes')::bigint=(m->>'vector_cache_bytes')::bigint+
+           (m->>'tuple_cache_bytes')::bigint,m::text;
     ASSERT (m->'timing_ns') ?& ARRAY['slice','lookup','compare','emit'];
     SELECT array_agg(body ORDER BY ts) INTO a FROM d_all WHERE ts>=3 AND ts<6;
     ASSERT a IS NOT DISTINCT FROM b[4:6];
-    ASSERT (sensor_compress.archive_metrics(true)->>'tuple_hit_rows')::int=0;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'tuple_hit_rows')::int=0 AND (m->>'tuple_subset_rows')::int=3,m::text;
+    SELECT array_agg(body ORDER BY ts) INTO a FROM d_all WHERE ts IN (4,6,8);
+    ASSERT a IS NOT DISTINCT FROM ARRAY[b[5],b[7],b[9]];
+    ASSERT (sensor_compress.archive_metrics(true)->>'tuple_subset_rows')::int=3;
     SET LOCAL sensor_compress.enable_archive_tuple_cache=off;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'tuple_cache_bytes')::int=0 AND (m->>'vector_cache_bytes')::int>0;
     PERFORM ts,body FROM d_all;
     ASSERT (sensor_compress.archive_metrics(true)->>'tuple_hit_rows')::int=0;
     SET LOCAL sensor_compress.enable_archive_tuple_cache=on;
+    PERFORM ts,body FROM d_all;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'tuple_cache_bytes')::int>0;
+    PERFORM set_config('sensor_compress.archive_cache_kb',
+        ceil((m->>'vector_cache_bytes')::numeric/1024)::text,true);
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'tuple_cache_bytes')::int=0 AND (m->>'vector_cache_bytes')::int>0;
+    SET LOCAL sensor_compress.archive_cache_kb=8192;
 END $$;
 -- Reuse the large body column but change its sibling. A cached row is
 -- valid only if the lifetime identity of *every* column matches.

@@ -8,7 +8,9 @@
 #include "access/stratnum.h"
 #include "access/xact.h"
 #include "catalog/pg_collation_d.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
+#include "common/hashfn.h"
 #include "common/int.h"
 #include "lib/ilist.h"
 #include "libpq/pqformat.h"
@@ -16,6 +18,7 @@
 #include "miscadmin.h"
 #include "port/pg_crc32c.h"
 #include "portability/instr_time.h"
+#include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -37,6 +40,7 @@ PG_FUNCTION_INFO_V1(sc_archive_integer_totals);
 PG_FUNCTION_INFO_V1(sc_archive_key);
 PG_FUNCTION_INFO_V1(sc_archive_metrics);
 PG_FUNCTION_INFO_V1(sc_archive_cache_clear);
+PG_FUNCTION_INFO_V1(sc_archive_regexp_replace);
 
 #define PREFIX 16              /* magic, directory CRC, rows, columns */
 #define ENTRY 16               /* wire type, typmod, raw and packed sizes */
@@ -65,7 +69,10 @@ typedef struct
     uint64 hits, misses, bypasses, evictions, invalidations, reused;
     uint64 size_ns, encode_ns, compress_ns, decompress_ns, restore_ns, emit_ns;
     uint64 slice_ns, lookup_ns, compare_ns, comparisons;
-    uint64 tuple_hits, tuple_builds, tuple_bypasses;
+    uint64 tuple_hits, tuple_builds, tuple_bypasses, subset_hits;
+    uint64 oversize, parallel_bypasses;
+    uint64 text_calls, text_hits, text_bypass, text_ns, text_allocated;
+    Size cache_peak;
     ColumnStats col[MaxTupleAttributeNumber];
 } Metrics;
 
@@ -77,6 +84,7 @@ static bool enable_writes;
 static bool enable_timing;
 static int cache_kb;
 static Size used_bytes;
+static Size tuple_bytes;
 static int entries;
 static dlist_head lru;
 static dlist_head buckets[BUCKETS];
@@ -107,9 +115,9 @@ timer_stop(instr_time start, uint64 *nanoseconds)
 
 typedef struct
 {
-    MemoryContext context;
+    MemoryContext context, tuple_context;
     dlist_node recent, bucket;
-    Size bytes;
+    Size bytes, tuple_size;
     Oid role, rowtype, type;
     int att, out, typmod, nrows, rawlen;
     bytea *packed;
@@ -131,6 +139,108 @@ typedef struct
     text *pattern;
     bool isnull;
 } RowFilter;
+
+/* A separate, bounded memo per expression state. No global Datum pointers:
+ * fn_mcxt owns the slots, including on ERROR or cancellation. The input
+ * bytes, not a hash or collation key, establish equality. */
+#define TEXT_SLOTS 128
+#define TEXT_SLOT_BYTES 1024
+typedef struct
+{
+    char *data;
+    int len;
+    int result;
+} TextSlot;
+
+typedef struct
+{
+    Oid role;
+    bool bypass;
+    int probes, hits;
+    TextSlot slots[TEXT_SLOTS];
+} TextMemo;
+
+Datum
+sc_archive_regexp_replace(PG_FUNCTION_ARGS)
+{
+    FmgrInfo *fl = fcinfo->flinfo;
+    TextMemo *memo = fl->fn_extra;
+    TextSlot *slot = NULL;
+    Oid original = F_REGEXP_REPLACE_TEXT_TEXT_TEXT;
+    text *input = NULL;
+    int len = 0;
+    Datum result;
+    instr_time start = timer_start();
+
+    if (!memo || memo->role != GetUserId())
+    {
+        FuncExpr *fn = (FuncExpr *) fl->fn_expr;
+
+        /* Also check direct SQL calls and already prepared statements. */
+        if (object_aclcheck(ProcedureRelationId, original, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+            aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FUNCTION, get_func_name(original));
+        if (!memo)
+        {
+            fl->fn_extra = memo = MemoryContextAllocZero(fl->fn_mcxt, sizeof(TextMemo));
+            metrics.text_allocated += sizeof(TextMemo);
+        }
+        else
+            memo->bypass = true;
+        memo->role = GetUserId();
+        if (!fn || !IsA(fn, FuncExpr) || list_length(fn->args) != 3 ||
+            !IsA(lsecond(fn->args), Const) || !IsA(lthird(fn->args), Const))
+            memo->bypass = true;
+    }
+    ++metrics.text_calls;
+    if (!memo->bypass &&
+        toast_raw_datum_size(PG_GETARG_DATUM(0)) <= TEXT_SLOT_BYTES + VARHDRSZ)
+    {
+        input = PG_GETARG_TEXT_PP(0);
+        len = VARSIZE_ANY_EXHDR(input);
+        slot = &memo->slots[hash_bytes((unsigned char *) VARDATA_ANY(input), len) % TEXT_SLOTS];
+        /* Stop hashing high-cardinality inputs after a short sample. */
+        if (memo->probes < 256 && ++memo->probes == 256 && memo->hits < 16)
+            memo->bypass = true;
+        if (slot->data && slot->len == len &&
+            memcmp(slot->data, VARDATA_ANY(input), len) == 0)
+        {
+            ++metrics.text_hits;
+            if (memo->hits < 16)
+                ++memo->hits;
+            /* A subsequent collision must not mutate an earlier result. */
+            result = PointerGetDatum(cstring_to_text_with_len(slot->data + len, slot->result));
+            timer_stop(start, &metrics.text_ns);
+            return result;
+        }
+    }
+    result = DirectFunctionCall3Coll(textregexreplace_noopt, PG_GET_COLLATION(),
+                                     PG_GETARG_DATUM(0), PG_GETARG_DATUM(1),
+                                     PG_GETARG_DATUM(2));
+    if (slot)
+    {
+        text *out = DatumGetTextPP(result);
+        int bytes = VARSIZE_ANY_EXHDR(out);
+
+        if (bytes <= TEXT_SLOT_BYTES - len)
+        {
+            if (!slot->data)
+            {
+                slot->data = MemoryContextAlloc(fl->fn_mcxt, TEXT_SLOT_BYTES);
+                metrics.text_allocated += TEXT_SLOT_BYTES;
+            }
+            slot->len = len;
+            memcpy(slot->data, VARDATA_ANY(input), len);
+            memcpy(slot->data + len, VARDATA_ANY(out), bytes);
+            slot->result = bytes;
+        }
+        else
+            ++metrics.text_bypass;
+    }
+    else
+        ++metrics.text_bypass;
+    timer_stop(start, &metrics.text_ns);
+    return result;
+}
 
 /* Persist a byte-order independent UTF8 key. Only equality is safe.
  * Hash collisions admit extra rows, rechecked by the original SQL. */
@@ -629,6 +739,7 @@ detach(Vector *v)
     dlist_delete(&v->recent);
     dlist_delete(&v->bucket);
     used_bytes -= v->bytes;
+    tuple_bytes -= v->tuple_size;
     --entries;
 }
 
@@ -659,9 +770,43 @@ assign_cache(bool enabled, void *extra)
         clear_cache();
 }
 
+/* Tuple copies are optional. Drop only the child contexts, keeping exact
+ * vector identities usable under a smaller budget or after SET ... = off. */
+static void
+drop_tuple_copies(Size limit)
+{
+    dlist_iter it;
+
+    dlist_reverse_foreach(it, &lru)
+    {
+        Vector *v = dlist_container(Vector, recent, it.cur);
+
+        if (!tuple_bytes || used_bytes <= limit)
+            break;
+        if (!v->tuple_context)
+            continue;
+        MemoryContextDelete(v->tuple_context);
+        v->tuple_context = NULL;
+        v->keys = NULL;
+        v->tuples = NULL;
+        used_bytes -= v->tuple_size;
+        tuple_bytes -= v->tuple_size;
+        v->bytes -= v->tuple_size;
+        v->tuple_size = 0;
+    }
+}
+
+static void
+assign_tuples(bool enabled, void *extra)
+{
+    if (!enabled)
+        drop_tuple_copies(0);
+}
+
 static void
 assign_budget(int kb, void *extra)
 {
+    drop_tuple_copies((Size) kb * 1024);
     trim_cache((Size) kb * 1024);
 }
 
@@ -682,7 +827,7 @@ sc_init_columns(void)
                              &enable_cache, false, PGC_USERSET, 0, NULL, assign_cache, NULL);
     DefineCustomBoolVariable("sensor_compress.enable_archive_tuple_cache",
                              "Reuse complete rows after exact column cache hits.", NULL,
-                             &cache_tuples, true, PGC_USERSET, 0, NULL, NULL, NULL);
+                             &cache_tuples, true, PGC_USERSET, 0, NULL, assign_tuples, NULL);
     DefineCustomIntVariable("sensor_compress.archive_cache_kb",
                             "Maximum retained column memory per backend.", NULL,
                             &cache_kb, 16384, 0, 1048576, PGC_USERSET, GUC_UNIT_KB,
@@ -716,6 +861,7 @@ retain(Vector *v)
     if (v->bytes > limit)
     {
         ++metrics.bypasses;
+        ++metrics.oversize;
         return;
     }
     trim_cache(limit - v->bytes);
@@ -723,6 +869,8 @@ retain(Vector *v)
     dlist_push_head(&lru, &v->recent);
     dlist_push_head(bucket_for(v->packed, v->att), &v->bucket);
     used_bytes += v->bytes;
+    tuple_bytes += v->tuple_size;
+    metrics.cache_peak = Max(metrics.cache_peak, used_bytes);
     ++entries;
 }
 
@@ -844,8 +992,18 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     int next = 0;
     bool reuse_text = kept == n && sc_text_type(a->atttypid);
     int in_place = 0;
-    bool cache = enable_cache && cache_kb > 0 && !IsParallelWorker() && !IsInParallelMode() &&
-        (Size) n * (sizeof(Datum) + sizeof(bool)) + VARSIZE(packed) <= (Size) cache_kb * 1024;
+    bool cache = enable_cache && cache_kb > 0;
+
+    if (cache && (IsParallelWorker() || IsInParallelMode()))
+    {
+        cache = false;
+        ++metrics.parallel_bypasses;
+    }
+    if (cache && (Size) n * (sizeof(Datum) + sizeof(bool)) + VARSIZE(packed) > (Size) cache_kb * 1024)
+    {
+        cache = false;
+        ++metrics.oversize;
+    }
 
     if (cache)
     {
@@ -1103,7 +1261,7 @@ legacy_rows(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
  * The child context is charged to the normal LRU budget and follows the
  * detached anchor on ERROR. Never promote sparse or newly decoded data. */
 static bool
-emit_cached(ReturnSetInfo *rs, Vector **vectors, int count, int n,
+emit_cached(ReturnSetInfo *rs, Vector **vectors, int count, int n, int kept, const int *rows,
             Datum *values, bool *nulls)
 {
     Vector *anchor;
@@ -1113,7 +1271,7 @@ emit_cached(ReturnSetInfo *rs, Vector **vectors, int count, int n,
     HeapTuple *tuples;
     uint64 *identity;
 
-    if (!enable_cache || !cache_tuples || !count || !next_identity)
+    if (!enable_cache || !cache_tuples || !count || !kept || !next_identity)
         return false;
     anchor = vectors[0];
     for (int j = 0; j < count; ++j)
@@ -1133,19 +1291,24 @@ emit_cached(ReturnSetInfo *rs, Vector **vectors, int count, int n,
         for (int j = 0; j < count; ++j)
             if (anchor->keys[j] != vectors[j]->identity)
                 return false;
-        for (int r = 0; r < n; ++r)
+        /* Only reuse tuples from a complete, previously verified projection.
+         * Always evaluate the current filters and use their source row IDs. */
+        for (int r = 0; r < kept; ++r)
         {
             CHECK_FOR_INTERRUPTS();
-            tuplestore_puttuple(rs->setResult, anchor->tuples[r]);
+            tuplestore_puttuple(rs->setResult, anchor->tuples[rows ? rows[r] : r]);
         }
-        metrics.tuple_hits += n;
+        if (kept == n)
+            metrics.tuple_hits += n;
+        else
+            metrics.subset_hits += kept;
         return true;
     }
 
     /* Give the original vectors priority. Reserve headroom before
      * allocating; very wide rows can exceed the estimate, so check
      * actual bytes as well before committing the child to the LRU. */
-    if (occupied + (Size) n * (80 + count * 8) > limit * 3 / 4)
+    if (kept != n || occupied + (Size) n * (80 + count * 8) > limit * 3 / 4)
         return false;
     child = AllocSetContextCreate(anchor->context, "archive vector", ALLOCSET_SMALL_SIZES);
     old = MemoryContextSwitchTo(child);
@@ -1177,6 +1340,8 @@ emit_cached(ReturnSetInfo *rs, Vector **vectors, int count, int n,
         anchor->keys = identity;
         anchor->nkeys = count;
         anchor->tuples = tuples;
+        anchor->tuple_context = child;
+        anchor->tuple_size = MemoryContextMemAllocated(child, true);
         anchor->width = rs->setDesc->natts;
         metrics.tuple_builds += n;
     }
@@ -1354,7 +1519,7 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     metrics.emitted += kept;
     metrics.output_columns += (uint64) kept * rs->setDesc->natts;
     start = timer_start();
-    if (kept == n && emit_cached(rs, vectors, count, n, values, nulls))
+    if (emit_cached(rs, vectors, count, n, kept, rows, values, nulls))
         kept = 0;  /* Already sent all rows to the tuplestore. */
     for (int r = 0; r < kept; ++r)
     {
@@ -1517,7 +1682,15 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         ",\"invalidations\":" UINT64_FORMAT ",\"reused_bytes\":" UINT64_FORMAT
         ",\"comparisons\":" UINT64_FORMAT ",\"tuple_hit_rows\":" UINT64_FORMAT
         ",\"tuple_build_rows\":" UINT64_FORMAT ",\"tuple_bypasses\":" UINT64_FORMAT
+        ",\"tuple_subset_rows\":" UINT64_FORMAT
+        ",\"cache_limit_bytes\":%zu,\"cache_peak_bytes\":%zu"
+        ",\"vector_cache_bytes\":%zu,\"tuple_cache_bytes\":%zu"
+        ",\"oversize_bypasses\":" UINT64_FORMAT ",\"parallel_bypasses\":" UINT64_FORMAT
+        ",\"text_allocated_bytes\":" UINT64_FORMAT
+        ",\"regexp_calls\":" UINT64_FORMAT
+        ",\"regexp_hits\":" UINT64_FORMAT ",\"regexp_bypasses\":" UINT64_FORMAT
         ",\"cache_bytes\":%zu,\"entries\":%d,\"timing_ns\":{"
+        "\"regexp\":" UINT64_FORMAT ","
         "\"slice\":" UINT64_FORMAT ",\"lookup\":" UINT64_FORMAT
         ",\"compare\":" UINT64_FORMAT ","
         "\"size\":" UINT64_FORMAT ",\"encode\":" UINT64_FORMAT
@@ -1531,7 +1704,11 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         metrics.hits, metrics.misses,
         metrics.bypasses, metrics.evictions, metrics.invalidations,
         metrics.reused, metrics.comparisons, metrics.tuple_hits, metrics.tuple_builds,
-        metrics.tuple_bypasses, used_bytes, entries, metrics.slice_ns, metrics.lookup_ns,
+        metrics.tuple_bypasses, metrics.subset_hits,
+        (Size) cache_kb * 1024, metrics.cache_peak, used_bytes - tuple_bytes, tuple_bytes,
+        metrics.oversize, metrics.parallel_bypasses, metrics.text_allocated,
+        metrics.text_calls, metrics.text_hits, metrics.text_bypass,
+        used_bytes, entries, metrics.text_ns, metrics.slice_ns, metrics.lookup_ns,
         metrics.compare_ns, metrics.size_ns, metrics.encode_ns,
         metrics.compress_ns, metrics.decompress_ns, metrics.restore_ns, metrics.emit_ns, metrics.filter_ns,
         metrics.aggregate_ns);
@@ -1552,6 +1729,9 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
     }
     appendStringInfoString(&json, "}}");
     if (PG_GETARG_BOOL(0))
+    {
         memset(&metrics, 0, sizeof(metrics));
+        metrics.cache_peak = used_bytes;
+    }
     return DirectFunctionCall1(jsonb_in, CStringGetDatum(json.data));
 }
