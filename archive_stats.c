@@ -33,6 +33,7 @@
 #include "parser/parsetree.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/acl.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -70,6 +71,7 @@ typedef struct
     Oid key_func;
     Oid project_func;
     List *text_bounds;
+    int nfilters;
     Node *whole;
     Node *overlap;
     Bitmapset *needed;
@@ -320,6 +322,13 @@ field(Archive *a, int att, enum Field slot, Oid type)
     return (Expr *) cast;
 }
 
+static bool
+plain_aggregate(Aggref *agg)
+{
+    return !agg->aggdistinct && !agg->aggorder && !agg->aggfilter &&
+        !agg->aggdirectargs && !agg->agglevelsup;
+}
+
 /* Accept exactly the built-in aggregate signatures, never overloads. */
 static bool
 check_aggregate(Archive *a, Aggref *agg)
@@ -328,8 +337,7 @@ check_aggregate(Archive *a, Aggref *agg)
     Var *v;
     bool numeric;
 
-    if (agg->aggdistinct || agg->aggorder || agg->aggfilter ||
-        agg->aggdirectargs || agg->agglevelsup)
+    if (!plain_aggregate(agg))
         return false;
     if (agg->aggfnoid == F_COUNT_)
         return agg->aggstar;
@@ -885,23 +893,168 @@ merge_aggregate(Archive *a, Aggref *agg)
                  cast_value(n, type));
 }
 
+/* A wider result alone is not proof that x+k cannot overflow before SUM.
+ * Check the entire source domain, including the endpoints. Only the
+ * built-in widening additions with a constant qualify, in either order. */
+static Var *
+shifted_input(OpExpr *op, Const **shift)
+{
+    Node *left, *right;
+    Oid fn;
+    Var *v;
+    Const *k;
+    int64 bound, lo, hi;
+
+    if (op->opno >= FirstNormalObjectId || list_length(op->args) != 2)
+        return NULL;
+    fn = get_opcode(op->opno);
+    switch (fn)
+    {
+        case F_INT24PL: case F_INT42PL:
+        case F_INT28PL: case F_INT82PL:
+        case F_INT48PL: case F_INT84PL:
+            break;
+        default:
+            return NULL;
+    }
+    /* The replacement no longer calls the original addition. */
+    if (object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+        return NULL;
+    left = linitial(op->args);
+    right = lsecond(op->args);
+    if (IsA(left, Const))
+    {
+        left = lsecond(op->args);
+        right = linitial(op->args);
+    }
+    if (!IsA(left, Var) || !IsA(right, Const))
+        return NULL;
+    v = (Var *) left;
+    k = (Const *) right;
+    if (k->constisnull || k->consttype != op->opresulttype)
+        return NULL;
+    if (k->consttype == INT4OID)
+    {
+        bound = DatumGetInt32(k->constvalue);
+        lo = PG_INT32_MIN;
+        hi = PG_INT32_MAX;
+    }
+    else
+    {
+        bound = DatumGetInt64(k->constvalue);
+        lo = PG_INT64_MIN;
+        hi = PG_INT64_MAX;
+    }
+    if (bound < lo - (v->vartype == INT2OID ? PG_INT16_MIN : PG_INT32_MIN) ||
+        bound > hi - (v->vartype == INT2OID ? PG_INT16_MAX : PG_INT32_MAX))
+        return NULL;
+    *shift = k;
+    return v;
+}
+
+/* Match a whole list of SUM(x) and SUM(x+k) without changing the query
+ * until every target has passed. The ordinary rewrite handles plain sums. */
+static Aggref *
+shared_sum(Query *q, List **shifts)
+{
+    Var *input = NULL;
+    bool shifted = false;
+    ListCell *lc;
+
+    if (q->jointree->quals)
+        return NULL;
+    foreach(lc, q->targetList)
+    {
+        TargetEntry *te = lfirst_node(TargetEntry, lc);
+        Aggref *agg;
+        Expr *arg;
+        Var *v;
+        Const *k = NULL;
+
+        if (te->resjunk || !IsA(te->expr, Aggref))
+            return NULL;
+        agg = (Aggref *) te->expr;
+        if (!plain_aggregate(agg) || list_length(agg->args) != 1 ||
+            (agg->aggfnoid != F_SUM_INT2 && agg->aggfnoid != F_SUM_INT4 &&
+             agg->aggfnoid != F_SUM_INT8) ||
+            object_aclcheck(ProcedureRelationId, agg->aggfnoid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+            return NULL;
+        arg = linitial_node(TargetEntry, agg->args)->expr;
+        if (IsA(arg, Var))
+            v = (Var *) arg;
+        else if (IsA(arg, OpExpr))
+            v = shifted_input((OpExpr *) arg, &k);
+        else
+            return NULL;
+        if (!v || (input && !equal(input, v)))
+            return NULL;
+        input = v;
+        shifted |= k != NULL;
+        *shifts = lappend(*shifts, k);
+    }
+    if (!shifted)
+        return NULL;
+    return (Aggref *) aggregate((Aggref *) linitial_node(TargetEntry, q->targetList)->expr,
+                                input->vartype == INT2OID ? F_SUM_INT2 : F_SUM_INT4,
+                                INT8OID, (Expr *) copyObject(input));
+}
+
+static void
+merge_shared_sum(Archive *a, Query *q, Aggref *base, List *shifts)
+{
+    int att = ((Var *) linitial_node(TargetEntry, base->args)->expr)->varattno;
+    Expr *sum = aggregate(base, F_SUM_NUMERIC, NUMERICOID,
+                          partial(a, base, att, TOTAL, NUMERICOID));
+    Expr *count = aggregate(base, F_SUM_INT4, INT8OID,
+                            partial(a, base, att, NVALUES, INT4OID));
+    ListCell *lc, *sc;
+
+    /* Identical Aggrefs share PostgreSQL transition states. Apply offsets
+     * only after combining all cold and hot contributions. A NULL base sum
+     * remains NULL for empty and all-NULL inputs. */
+    forboth(lc, q->targetList, sc, shifts)
+    {
+        TargetEntry *te = lfirst_node(TargetEntry, lc);
+        Const *k = lfirst(sc);
+        Expr *value = copyObject(sum);
+
+        if (k)
+            value = call2(F_NUMERIC_ADD, NUMERICOID, value,
+                          call2(F_NUMERIC_MUL, NUMERICOID,
+                                cast_value((Expr *) copyObject(k), NUMERICOID),
+                                cast_value(copyObject(count), NUMERICOID)));
+        te->expr = cast_value(value, exprType((Node *) te->expr));
+    }
+}
+
 static bool
 rewrite_aggregates(Query *q, Archive a)
 {
     ListCell *lc;
     ArrayExpr *placeholder;
     int att = -1;
+    List *shifts = NIL;
+    Aggref *base = shared_sum(q, &shifts);
 
     /* Two extra slots per AVG is the upper bound. Avoid overwide plans. */
-    if (list_length(a.set->targetList) + 2 * list_length(q->targetList) > MaxTupleAttributeNumber)
+    if (list_length(a.set->targetList) + 2 * (base ? 1 : list_length(q->targetList)) >
+        MaxTupleAttributeNumber)
         return false;
-    foreach(lc, q->targetList)
+    if (base)
     {
-        TargetEntry *te = lfirst_node(TargetEntry, lc);
-
-        if (te->resjunk || !IsA(te->expr, Aggref) ||
-            !check_aggregate(&a, (Aggref *) te->expr))
+        if (!check_aggregate(&a, base))
             return false;
+    }
+    else
+    {
+        foreach(lc, q->targetList)
+        {
+            TargetEntry *te = lfirst_node(TargetEntry, lc);
+
+            if (te->resjunk || !IsA(te->expr, Aggref) ||
+                !check_aggregate(&a, (Aggref *) te->expr))
+                return false;
+        }
     }
     if (!time_bounds(&a, q->jointree->quals))
         return false;
@@ -924,11 +1077,16 @@ rewrite_aggregates(Query *q, Archive a)
             begin_block_aggregate(&a, q);
     }
 
-    foreach(lc, q->targetList)
+    if (base)
+        merge_shared_sum(&a, q, base, shifts);
+    else
     {
-        TargetEntry *te = lfirst_node(TargetEntry, lc);
+        foreach(lc, q->targetList)
+        {
+            TargetEntry *te = lfirst_node(TargetEntry, lc);
 
-        te->expr = merge_aggregate(&a, (Aggref *) te->expr);
+            te->expr = merge_aggregate(&a, (Aggref *) te->expr);
+        }
     }
     if (q->jointree->quals)
     {
@@ -998,8 +1156,8 @@ project_columns(Query *q, Archive *a)
             makeConst(BYTEAOID, -1, InvalidOid, -1, PointerGetDatum(mask), false, false);
 }
 
-/* The reader receives a bounded array of (attribute, strategy, value)
- * triples. PostgreSQL supplies the current bind values on each execution.
+/* The reader receives bounded (attribute, strategy, value) triples,
+ * with extra keys after an IN header. PostgreSQL supplies current binds.
  * All filters remain on the original SELECT for the executor to recheck. */
 static ArrayExpr *
 int8_array(List *elements)
@@ -1095,8 +1253,24 @@ device_test(Archive *a, List *values)
     return (Node *) make_orclause(list_make2(overlap, missing));
 }
 
-/* IN on a device column can prune blocks, but is still evaluated row by
- * row by PostgreSQL. Require built-in equality and deterministic text semantics. */
+/* IN (1,2) on int8 can widen each item implicitly. A widening cast does
+ * not change an integer key. Never unwrap narrowing or user casts. */
+static Node *
+list_item(Node *item)
+{
+    if (IsA(item, FuncExpr))
+    {
+        FuncExpr *cast = (FuncExpr *) item;
+
+        if (cast->funcformat == COERCE_IMPLICIT_CAST &&
+            (cast->funcid == F_INT8_INT4 || cast->funcid == F_INT8_INT2 ||
+             cast->funcid == F_INT4_INT2))
+            return linitial(cast->args);
+    }
+    return text_arg(item);
+}
+
+/* A device index can also prune whole blocks independently of row filtering. */
 static Node *
 device_list(Archive *a, ScalarArrayOpExpr *op)
 {
@@ -1140,21 +1314,9 @@ device_list(Archive *a, ScalarArrayOpExpr *op)
         return NULL;
     foreach(cell, arr->elements)
     {
-        Node *item = lfirst(cell);
+        Node *item = list_item(lfirst(cell));
         Expr *key;
 
-        /* IN (1,2) on int8 has implicit widening casts on each item.
-         * The integer key is unchanged. Never unwrap a narrowing cast. */
-        if (IsA(item, FuncExpr))
-        {
-            FuncExpr *cast = (FuncExpr *) item;
-
-            if (cast->funcformat == COERCE_IMPLICIT_CAST &&
-                (cast->funcid == F_INT8_INT4 || cast->funcid == F_INT8_INT2 ||
-                 cast->funcid == F_INT4_INT2))
-                item = linitial(cast->args);
-        }
-        item = text_arg(item);
         if (sc_text_type(v->vartype) != sc_text_type(exprType(item)))
             return NULL;
         key = filter_key(a, item);
@@ -1163,6 +1325,75 @@ device_list(Archive *a, ScalarArrayOpExpr *op)
         keys = lappend(keys, key);
     }
     return keys ? device_test(a, keys) : NULL;
+}
+
+/* Only built-in integer equality with ANY semantics. Build the whole
+ * disjunction privately: pushing just part of a list can lose rows. */
+static bool
+integer_list(Archive *a, ScalarArrayOpExpr *op, List **program)
+{
+    Var *v;
+    Node *input;
+    List *keys = NIL;
+    Oid family;
+
+    if (!op->useOr || op->opno >= FirstNormalObjectId ||
+        list_length(op->args) != 2 || !IsA(linitial(op->args), Var))
+        return false;
+    v = linitial_node(Var, op->args);
+    input = lsecond(op->args);
+    if (v->varno != 1 || v->varlevelsup || v->varattno <= 0 ||
+        v->varattno > list_length(a->cold->targetList) || !sc_integer_type(v->vartype))
+        return false;
+    family = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
+    if (get_op_opfamily_strategy(op->opno, family) != BTEqualStrategyNumber)
+        return false;
+    if (IsA(input, ArrayExpr))
+    {
+        ArrayExpr *arr = (ArrayExpr *) input;
+        ListCell *lc;
+
+        if (arr->multidims || !sc_integer_type(arr->element_typeid) ||
+            list_length(arr->elements) > SC_MAX_IN)
+            return false;
+        foreach(lc, arr->elements)
+        {
+            Node *item = list_item(lfirst(lc));
+            Expr *key;
+
+            if (!sc_integer_type(exprType(item)) || !(key = filter_key(a, item)))
+                return false;
+            keys = lappend(keys, key);
+        }
+    }
+    else if (IsA(input, Const) && !((Const *) input)->constisnull)
+    {
+        ArrayType *arr = DatumGetArrayTypeP(((Const *) input)->constvalue);
+        Oid elem = ARR_ELEMTYPE(arr);
+        Datum *values;
+        bool *nulls, byval;
+        int16 len;
+        char align;
+        int n;
+
+        if (!sc_integer_type(elem) || ARR_NDIM(arr) > 1 ||
+            (ARR_NDIM(arr) && ARR_DIMS(arr)[0] > SC_MAX_IN))
+            return false;
+        get_typlenbyvalalign(elem, &len, &byval, &align);
+        deconstruct_array(arr, elem, len, byval, align, &values, &nulls, &n);
+        for (int i = 0; i < n; ++i)
+            if (!nulls[i])
+                keys = lappend(keys, filter_key(a, (Node *) makeConst(
+                    elem, -1, InvalidOid, len, values[i], false, byval)));
+    }
+    else
+        return false;
+    *program = list_concat(*program, list_make3(int8_const(v->varattno),
+                                                int8_const(SC_INT_IN),
+                                                int8_const(list_length(keys))));
+    *program = list_concat(*program, keys);
+    ++a->nfilters;
+    return true;
 }
 
 static bool
@@ -1175,17 +1406,21 @@ collect_filters(Archive *a, Node *expr, List **program, Node **devices)
     if (is_andclause(expr))
     {
         ListCell *cell;
-        bool safe = true;
+        bool any = false;
 
+        /* Each conjunct is necessary on its own. Leave other predicates
+         * (including entire ORs) to the original executor qual. */
         foreach(cell, ((BoolExpr *) expr)->args)
-            if (!collect_filters(a, lfirst(cell), program, devices))
-                safe = false;
-        return safe;
+            if (collect_filters(a, lfirst(cell), program, devices))
+                any = true;
+        return any;
     }
+    if (a->nfilters >= SC_MAX_FILTERS)
+        return false;
     if (IsA(expr, ScalarArrayOpExpr))
     {
         *devices = make_and_qual(*devices, device_list(a, (ScalarArrayOpExpr *) expr));
-        return false;
+        return integer_list(a, (ScalarArrayOpExpr *) expr, program);
     }
     if (IsA(expr, NullTest))
     {
@@ -1247,7 +1482,14 @@ collect_filters(Archive *a, Node *expr, List **program, Node **devices)
             family = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
             strategy = get_op_opfamily_strategy(oid, family);
             if (strategy < BTLessStrategyNumber || strategy > BTGreaterStrategyNumber)
-                return false;
+            {
+                Oid eq = get_negator(oid);
+
+                if (!sc_integer_type(v->vartype) || !OidIsValid(eq) ||
+                    get_op_opfamily_strategy(eq, family) != BTEqualStrategyNumber)
+                    return false;
+                strategy = SC_INT_NE;
+            }
             key = filter_key(a, bound);
         }
         if (!key)
@@ -1262,10 +1504,9 @@ collect_filters(Archive *a, Node *expr, List **program, Node **devices)
     if (enable_device_index && a->device_ids && v->varattno == a->device_att &&
         strategy == BTEqualStrategyNumber && (sc_integer_type(v->vartype) || sc_text_type(v->vartype)))
         *devices = make_and_qual(*devices, device_test(a, list_make1(copyObject(key))));
-    if (list_length(*program) >= 3 * SC_MAX_FILTERS)
-        return false;
     *program = list_concat(*program, list_make3(int8_const(v->varattno),
                                                 int8_const(strategy), key));
+    ++a->nfilters;
     return true;
 }
 
@@ -1276,7 +1517,7 @@ push_filters(Query *q, Archive *a)
     Node *devices = NULL;
     List *program = NIL;
     Const *mask;
-    bool safe;
+    bool pushed;
 
     if (a->unnest || list_length(a->read->args) != 12 || !q->jointree->quals ||
         q->hasSubLinks || q->cteList || q->hasTargetSRFs ||
@@ -1286,13 +1527,14 @@ push_filters(Query *q, Archive *a)
     a->key_func = LookupFuncName(list_make2(makeString("sensor_compress"),
                                            makeString("_archive_key")), 1, &arg, true);
     if (!OidIsValid(a->key_func) ||
-        getExtensionOfObject(ProcedureRelationId, a->key_func) != get_extension_oid("sensor_compress", true))
+        getExtensionOfObject(ProcedureRelationId, a->key_func) != get_extension_oid("sensor_compress", true) ||
+        object_aclcheck(ProcedureRelationId, a->key_func, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
         return;
-    safe = collect_filters(a, q->jointree->quals, &program, &devices);
+    pushed = collect_filters(a, q->jointree->quals, &program, &devices);
     if (devices)
         a->cold->jointree->quals = make_and_qual(a->cold->jointree->quals, devices);
     mask = list_nth_node(Const, a->read->args, 7);
-    if (safe && program && enable_late && !mask->constisnull)
+    if (pushed && enable_late && !mask->constisnull)
         lfirst(list_nth_cell(a->read->args, 9)) = int8_array(program);
     else
         a->text_bounds = NIL;

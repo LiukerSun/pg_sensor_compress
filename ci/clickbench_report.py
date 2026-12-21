@@ -8,12 +8,12 @@ from statistics import median
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
-from clickbench.sample import HASHES, REV, ROWS, SCAN_QUERIES, STATS
+from clickbench.sample import HASHES, INTEGER_FILTER_QUERIES, REV, ROWS, SCAN_QUERIES, STATS
 from process_memory import simultaneous_peak
 
 
 ARMS = ("plain", "off", "on")
-AGGREGATE_COLUMNS = {1: set(), 3: {"21", "41"}, 4: {"10"}, 7: set()}
+AGGREGATE_COLUMNS = {1: set(), 3: {"21", "41"}, 4: {"10"}, 7: set(), 30: {"21"}}
 SCAN_QUERIES_180 = (5, 11, 13, 21, 22, 23, 24, 25, 31, 34)
 GROUP_TEXT_COLUMNS = {6: "40", 17: "40", 18: "40", 19: "40", 34: "14", 35: "14"}
 
@@ -38,18 +38,27 @@ def verify_paths(data, query, profiled):
     for arm in modes:
         metrics = query["aggregate_metrics"][arm]
         demand = arm == "demand" or data.get("compare_on_demand")
-        columns = AGGREGATE_COLUMNS[number] if demand else set()
+        version = data["archive" if arm == "on" else arm]["version"]
+        # 1.8.2 passes every ResolutionWidth to the native aggregate, even
+        # with precomputed statistics. 1.8.3 shares one sum/count pair.
+        projected = number == 30 and version == "1.8.2"
+        columns = AGGREGATE_COLUMNS[number] if demand or projected else set()
         check(metrics["blocks"] == blocks and metrics["placeholders"] == (0 if columns else blocks)
               and set(metrics["columns"]) == columns
               and all(c["requests"] == blocks and c["decoded"] == blocks
                       for c in metrics["columns"].values()),
               f"Q{number} unexpected {arm} block reads")
-        if not profiled or number not in (3, 4):
+        if not profiled or number not in (3, 4, 30):
             continue
-        version = data["archive" if arm == "on" else arm]["version"]
-        compact = version not in ("1.7.0", "1.8.0", "1.8.1")
-        rows = (blocks if compact else ROWS) if columns else 0
-        width = 2 * len(columns) if compact else 105
+        compact = not projected and version not in ("1.7.0", "1.8.0", "1.8.1")
+        if compact:
+            reader, rows, width = "_archive_integer_totals", blocks, 2 * len(columns)
+        elif projected:
+            reader, rows, width = "_archive_project", ROWS, 1
+        else:
+            reader, rows, width = "_archive_rows", ROWS, 105
+        if not columns:
+            rows = 0
         check(metrics["hits"] == 0 and metrics["emitted_rows"] == rows and
               metrics["emitted_fields"] == rows * width and
               metrics.get("summarized_rows", 0) == (ROWS if compact and columns else 0) and
@@ -63,8 +72,42 @@ def verify_paths(data, query, profiled):
         scans = [node for node in plan_nodes(plan) if node.get("Node Type") == "Function Scan"]
         check(plan.get("Node Type") == "Aggregate" and plan.get("Temp Written Blocks", -1) >= 0
               and len(scans) == 1 and scans[0]["Actual Loops"] == blocks and
-              scans[0]["Function Name"] == ("_archive_integer_totals" if compact else "_archive_rows"),
+              scans[0]["Function Name"] == reader,
               f"Q{number} unexpected {arm} aggregate plan")
+
+
+def verify_integer_filters(data):
+    """Q2/Q8 have matches. Q39/Q41 reject all rows on the pinned day."""
+    blocks = data["archive"]["blocks"]
+    modes = {"on"} | ({"demand", "previous"} & data.keys())
+    for number in INTEGER_FILTER_QUERIES:
+        samples = data["queries"][number - 1].get("scan_metrics", {})
+        check(set(samples) == modes, f"Q{number} missing integer filter metrics")
+        for mode, m in samples.items():
+            demand = mode == "demand" or data.get("compare_on_demand")
+            empty = number in (39, 41)
+            check(m["hits"] == 0, f"Q{number} unexpected cache hit")
+            if empty and not demand:
+                check(m["blocks"] == 0 and not m["columns"] and m["emitted_rows"] == 0,
+                      f"Q{number} unexpected reads after block pruning")
+                continue
+            check(m["blocks"] == m["projected_blocks"] == blocks and
+                  all(c["decoded"] == c["requests"] == blocks and c["restored"] == ROWS
+                      for c in m["columns"].values()), f"Q{number} incomplete {mode} scan")
+            if data["archive" if mode == "on" else mode]["version"] == "1.8.2":
+                width = 6 if empty else 1
+                check(m["filter_blocks"] == 0 and m["emitted_rows"] == ROWS and
+                      m["emitted_fields"] == ROWS * width and len(m["columns"]) == width,
+                      f"Q{number} unexpected 1.8.2 layout")
+                continue
+            rows = 0 if empty else 2885
+            check(set(m["columns"]) == ({"7"} if empty else {"41"}) and
+                  m["filter_columns"] == m["filter_blocks"] == blocks and
+                  m["filter_input_rows"] == ROWS and m["filter_output_rows"] == rows and
+                  m["emitted_rows"] == m["emitted_fields"] == rows and
+                  m["empty_blocks"] == (blocks if empty else 0) and
+                  m["skipped_columns"] == (blocks * 5 if empty else 0),
+                  f"Q{number} unexpected {mode} integer filtering")
 
 
 def verify_scans(data):
@@ -160,7 +203,9 @@ def memory_summary(data):
 def aggregate_summary(data):
     lines = ["| Replay | SQL | Blocks skipped via statistics | Rows summarized | Rows emitted | "
              "Fields emitted | Temp pages written |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
-    for q in data["queries"][2:4]:
+    for q in data["queries"]:
+        if q["id"] not in (3, 4, 30) or "aggregate_plans" not in q:
+            continue
         for mode, metrics in q["aggregate_metrics"].items():
             name = (data["archive" if mode == "on" else mode]["version"] if "previous" in data
                     else ("On demand" if mode == "demand" else "Precomputed"))
@@ -196,11 +241,15 @@ def render(data, commit):
           and len(set(pids.values())) == len(arms), "Session mismatch")
     check([q["id"] for q in data["queries"]] == list(range(1, 44)), "Incomplete query set")
     scans = any("scan_metrics" in q for q in data["queries"])
+    plans = any("aggregate_plans" in q for q in data["queries"])
+    check(not plans or scans, "Missing scan counters for profiled aggregates")
     check(not compare_demand or scans, "Missing on-demand diagnostic replay")
     if scans:
         verify_scans(data)
-    profiled = scans and (data["archive"]["version"] == "1.8.2" or
-                          any("aggregate_plans" in q for q in data["queries"]))
+    profiled = scans and (data["archive"]["version"] in ("1.8.2", "1.8.3") or plans)
+    shifted = profiled and data["archive"]["version"] == "1.8.3"
+    if shifted:
+        verify_integer_filters(data)
     totals = {arm: 0.0 for arm in arms}
     lines = []
     for query in data["queries"]:
@@ -212,7 +261,7 @@ def render(data, commit):
               f"Q{number} result mismatch")
         if number == 31:
             check(query["all_groups"] == 4141, "Incomplete Q31 groups")
-        if (demand or (previous and profiled)) and number in AGGREGATE_COLUMNS:
+        if (demand or (previous and profiled)) and number in AGGREGATE_COLUMNS and (number != 30 or shifted):
             verify_paths(data, query, profiled)
         values = []
         for arm in arms:
