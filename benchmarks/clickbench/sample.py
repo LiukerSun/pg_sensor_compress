@@ -377,19 +377,6 @@ def benchmark(report, sessions, lines, rounds, reference):
         plan = sessions["on"].execute("EXPLAIN (VERBOSE,COSTS OFF) " + archived)
         q["plan"] = plan.decode().splitlines()
         q["stats_plan"] = b"__sc_partial_" in plan
-        if "demand" in sessions and i in (1, 3, 4, 7):
-            # Diagnose the fast paths outside all measured statements. Q1
-            # and Q7 need only block headers even without column_stats.
-            q["aggregate_metrics"] = {}
-            for mode in ("on", "demand"):
-                conn = sessions[mode]
-                conn.execute("SELECT sensor_compress.archive_metrics(true);")
-                output = conn.execute(archived)
-                if hashlib.sha256(output).hexdigest() != q["result_sha256"]["plain"]:
-                    raise ValueError(f"Q{i} {mode} aggregate changed on replay")
-                row = conn.execute("SELECT sensor_compress.archive_metrics(true);")
-                field, = next(csv.reader(io.StringIO(row.decode())))
-                q["aggregate_metrics"][mode] = json.loads(field)
         q["block_filter"] = any(
             (b"Filter:" in line or b"Index Cond:" in line) and
             any(name in line for name in (b"b.first_time", b"b.last_time", b"b.column_stats"))
@@ -414,6 +401,33 @@ def benchmark(report, sessions, lines, rounds, reference):
     }
 
 
+def json_field(conn, sql):
+    field, = next(csv.reader(io.StringIO(conn.execute(sql).decode())))
+    return json.loads(field)
+
+
+def profile_aggregates(report, sessions, lines, timing):
+    """Keep Q1/Q7 header checks. Capture Q3/Q4 counters and plan from one execution."""
+    reset = "SELECT sensor_compress.archive_metrics(true);"
+    for mode in ("on", "previous", "demand"):
+        if mode not in sessions:
+            continue
+        conn = sessions[mode]
+        if timing:
+            conn.execute("SET sensor_compress.enable_archive_timing=on;")
+        for number in (1, 3, 4, 7):
+            q = report["queries"][number - 1]
+            sql = lines[number - 1].replace(" FROM hits", " FROM hits_all")
+            conn.execute(reset)
+            if hashlib.sha256(conn.execute(sql)).hexdigest() != q["result_sha256"]["plain"]:
+                raise ValueError(f"Q{number} {mode} aggregate changed on replay")
+            if timing and number in (3, 4):
+                conn.execute(reset)
+                plan = json_field(conn, "EXPLAIN (ANALYZE, BUFFERS, TIMING ON, FORMAT JSON) " + sql)
+                q.setdefault("aggregate_plans", {})[mode] = plan[0]
+            q.setdefault("aggregate_metrics", {})[mode] = json_field(conn, reset)
+
+
 def profile_scans(report, sessions, lines):
     """Replay the same pinned statements after timing, without changing the measured GUCs."""
     for mode in ("on", "previous", "demand"):
@@ -428,9 +442,8 @@ def profile_scans(report, sessions, lines):
             digest = hashlib.sha256(conn.execute(sql)).hexdigest()
             if digest != query["result_sha256"][mode]:
                 raise ValueError(f"Q{number} {mode} result changed during scan replay")
-            row = conn.execute("SELECT sensor_compress.archive_metrics(true);")
-            field, = next(csv.reader(io.StringIO(row.decode())))
-            query.setdefault("scan_metrics", {})[mode] = json.loads(field)
+            query.setdefault("scan_metrics", {})[mode] = json_field(
+                conn, "SELECT sensor_compress.archive_metrics(true);")
 
 
 def run(report, args, plain, archive, extra=None):
@@ -443,7 +456,8 @@ def run(report, args, plain, archive, extra=None):
         ORDER BY name;""").decode())))
     report["plain"] = load(plain, False)
     report["dates"] = psql(plain, "SELECT min(eventdate),max(eventdate) FROM hits;").decode().strip()
-    report["archive"] = load(archive, True, args.candidate_dir, args.candidate_version)
+    report["archive"] = load(archive, True, args.candidate_dir, args.candidate_version,
+                             on_demand=args.compare_on_demand)
     report["space_saved"] = 1 - report["archive"]["total_bytes"] / report["plain"]["total_bytes"]
     report["row_digest"] = fingerprint(plain, "hits")
     if fingerprint(archive, "hits_all") != report["row_digest"]:
@@ -459,7 +473,12 @@ def run(report, args, plain, archive, extra=None):
                 info["metadata_bytes"] != 0 or not report["archive"]["metadata_bytes"]):
             raise ValueError("Expected identical blocks with and without statistics")
     if previous:
-        report["previous"] = load(previous, True, args.compare, args.baseline_version)
+        report["previous"] = load(previous, True, args.compare, args.baseline_version,
+                                  on_demand=args.compare_on_demand)
+        if args.compare_on_demand:
+            report["compare_on_demand"] = True
+            if report["archive"]["metadata_bytes"] or report["previous"]["metadata_bytes"]:
+                raise ValueError("On-demand comparison unexpectedly stored column statistics")
         if fingerprint(previous, "hits_all") != report["row_digest"]:
             raise ValueError("Baseline row multiset mismatch")
         if report["previous"]["module"] == report["archive"]["module"]:
@@ -494,6 +513,8 @@ def run(report, args, plain, archive, extra=None):
                     conn.execute("SET sensor_compress.enable_archive_cache=off; "
                                  "SET sensor_compress.enable_archive_timing=off;")
         benchmark(report, sessions, lines, args.rounds, "previous" if previous else "off")
+        if demand or (previous and args.profile_scans):
+            profile_aggregates(report, sessions, lines, args.profile_scans)
         if args.profile_scans:
             profile_scans(report, sessions, lines)
     if args.sample_memory:
@@ -518,6 +539,8 @@ def arguments(argv=None):
     parser.add_argument("--candidate-dir", type=Path, help="isolated build root, default: installed module")
     parser.add_argument("--candidate-version", help="SQL extension version, default: control file")
     parser.add_argument("--baseline-version", help="SQL extension version under --compare")
+    parser.add_argument("--compare-on-demand", action="store_true",
+                        help="use on-demand statistics for both versions under --compare")
     parser.add_argument("--rounds", type=int, default=9, help="measured rounds per query, minimum 9")
     parser.add_argument("--suite", choices=("clickbench", "projections"), default="clickbench")
     parser.add_argument("--serial", action="store_true", help="disable parallel queries in every timed arm")
@@ -532,6 +555,8 @@ def arguments(argv=None):
         parser.error("--rounds must be at least 9")
     if args.baseline_version and not args.compare:
         parser.error("--baseline-version requires --compare")
+    if args.compare_on_demand and not (args.compare and args.profile_scans):
+        parser.error("--compare-on-demand requires --compare and --profile-scans")
     if args.include_on_demand and args.suite != "clickbench":
         parser.error("--include-on-demand requires --suite clickbench")
     if args.profile_scans and (args.suite != "clickbench" or not args.serial or args.toggle):

@@ -23,17 +23,48 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def verify_paths(query, blocks):
+def plan_nodes(node):
+    yield node
+    for child in node.get("Plans", []):
+        yield from plan_nodes(child)
+
+
+def verify_paths(data, query, profiled):
     number = query["id"]
+    blocks = data["archive"]["blocks"]
+    modes = {"on"} | ({"previous", "demand"} & data.keys())
     check(query["stats_plan"], f"Q{number} missing aggregate plan")
-    for arm in ("on", "demand"):
+    check(set(query.get("aggregate_metrics", {})) == modes, f"Q{number} missing aggregate metrics")
+    for arm in modes:
         metrics = query["aggregate_metrics"][arm]
-        columns = AGGREGATE_COLUMNS[number] if arm == "demand" else set()
+        demand = arm == "demand" or data.get("compare_on_demand")
+        columns = AGGREGATE_COLUMNS[number] if demand else set()
         check(metrics["blocks"] == blocks and metrics["placeholders"] == (0 if columns else blocks)
               and set(metrics["columns"]) == columns
               and all(c["requests"] == blocks and c["decoded"] == blocks
                       for c in metrics["columns"].values()),
               f"Q{number} unexpected {arm} block reads")
+        if not profiled or number not in (3, 4):
+            continue
+        version = data["archive" if arm == "on" else arm]["version"]
+        compact = version not in ("1.7.0", "1.8.0", "1.8.1")
+        rows = (blocks if compact else ROWS) if columns else 0
+        width = 2 * len(columns) if compact else 105
+        check(metrics["hits"] == 0 and metrics["emitted_rows"] == rows and
+              metrics["emitted_fields"] == rows * width and
+              metrics.get("summarized_rows", 0) == (ROWS if compact and columns else 0) and
+              all(c["restored"] == ROWS for c in metrics["columns"].values()),
+              f"Q{number} unexpected {arm} aggregate row layout")
+        timing = metrics["timing_ns"]
+        phases = ("slice", "decompress", "restore", "emit") + (("aggregate",) if compact else ())
+        check(all(timing.get(phase, -1) >= 0 for phase in phases),
+              f"Q{number} invalid {arm} reader timing")
+        plan = query.get("aggregate_plans", {}).get(arm, {}).get("Plan", {})
+        scans = [node for node in plan_nodes(plan) if node.get("Node Type") == "Function Scan"]
+        check(plan.get("Node Type") == "Aggregate" and plan.get("Temp Written Blocks", -1) >= 0
+              and len(scans) == 1 and scans[0]["Actual Loops"] == blocks and
+              scans[0]["Function Name"] == ("_archive_integer_totals" if compact else "_archive_rows"),
+              f"Q{number} unexpected {arm} aggregate plan")
 
 
 def verify_scans(data):
@@ -126,6 +157,20 @@ def memory_summary(data):
     return [*lines, "", "Four concurrent sessions after the timed run. Sampled peaks are not limits.", ""]
 
 
+def aggregate_summary(data):
+    lines = ["| Replay | SQL | Blocks skipped via statistics | Rows summarized | Rows emitted | "
+             "Fields emitted | Temp pages written |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for q in data["queries"][2:4]:
+        for mode, metrics in q["aggregate_metrics"].items():
+            name = (data["archive" if mode == "on" else mode]["version"] if "previous" in data
+                    else ("On demand" if mode == "demand" else "Precomputed"))
+            plan = q["aggregate_plans"][mode]["Plan"]
+            lines.append(f"| {name} | {q['id']} | {metrics['placeholders']} | "
+                         f"{metrics.get('summarized_rows', 0):,} | {metrics['emitted_rows']:,} | "
+                         f"{metrics['emitted_fields']:,} | {plan['Temp Written Blocks']} |")
+    return [*lines, "", "Counters from diagnostic replays after all timed rounds.", ""]
+
+
 def render(data, commit):
     check(re.fullmatch(r"[0-9a-f]{40}", commit), "Invalid commit")
     check(data["suite"] == "clickbench" and data["revision"] == REV
@@ -135,18 +180,27 @@ def render(data, commit):
     check(data["serial"] and data["toggle"] == (None if previous else STATS) and data["rounds"] == 9
           and data["warmup"] == 1, "Unexpected measurement settings")
     demand = "demand" in data
+    compare_demand = data.get("compare_on_demand", False)
+    check(not compare_demand or previous, "On-demand comparison requires a baseline")
     arms = ARMS + ("demand",) if demand else ARMS
     if previous:
         check(not demand and previous["block_digest"] == data["archive"]["block_digest"] and
               previous["blocks"] == data["archive"]["blocks"] > 0 and
               previous["module"] != data["archive"]["module"], "Invalid version comparison")
         arms = ("plain", "previous", "on")
+        if compare_demand:
+            check(previous["metadata_bytes"] == data["archive"]["metadata_bytes"] == 0,
+                  "On-demand comparison contains statistics")
     pids = data["backend_pids"]
     check(pids == data["final_backend_pids"] and set(pids) == set(arms)
           and len(set(pids.values())) == len(arms), "Session mismatch")
     check([q["id"] for q in data["queries"]] == list(range(1, 44)), "Incomplete query set")
-    if any("scan_metrics" in q for q in data["queries"]):
+    scans = any("scan_metrics" in q for q in data["queries"])
+    check(not compare_demand or scans, "Missing on-demand diagnostic replay")
+    if scans:
         verify_scans(data)
+    profiled = scans and (data["archive"]["version"] == "1.8.2" or
+                          any("aggregate_plans" in q for q in data["queries"]))
     totals = {arm: 0.0 for arm in arms}
     lines = []
     for query in data["queries"]:
@@ -158,8 +212,8 @@ def render(data, commit):
               f"Q{number} result mismatch")
         if number == 31:
             check(query["all_groups"] == 4141, "Incomplete Q31 groups")
-        if demand and number in AGGREGATE_COLUMNS:
-            verify_paths(query, data["archive"]["blocks"])
+        if (demand or (previous and profiled)) and number in AGGREGATE_COLUMNS:
+            verify_paths(data, query, profiled)
         values = []
         for arm in arms:
             times = query[arm]
@@ -187,6 +241,8 @@ def render(data, commit):
     if previous:
         labels = f"| Median (ms) | Native PG | {previous['version']} | {version} |"
         details = "The two versions use identical compressed data and separate libraries."
+        if compare_demand:
+            details += " Both versions compute statistics on demand."
     return "\n".join([
         "# ClickBench · PostgreSQL 18",
         "",
@@ -199,6 +255,7 @@ def render(data, commit):
         f"({plain / 2**20:.2f} MiB native, {archive / 2**20:.2f} MiB archived).",
         "",
         *(archive_summary(data) if demand else []),
+        *(aggregate_summary(data) if profiled and (demand or previous) else []),
         *(memory_summary(data) if "aggregate_memory" in data else []),
         labels,
         "| --- |" + " ---: |" * len(arms),

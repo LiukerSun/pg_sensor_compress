@@ -36,10 +36,14 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(sample.arguments([]).rounds, 9)
         self.assertTrue(sample.arguments(["--include-on-demand"]).include_on_demand)
         self.assertTrue(sample.arguments(["--profile-scans", "--serial"]).profile_scans)
+        self.assertTrue(sample.arguments(["--compare", "old", "--compare-on-demand",
+                                          "--serial", "--profile-scans"]).compare_on_demand)
         args = sample.arguments(["--rounds", "11", "--candidate-version", "2.2",
                                  "--compare", "old", "--baseline-version", "2.0"])
         self.assertEqual((args.rounds, args.baseline_version, args.candidate_version), (11, "2.0", "2.2"))
         for options in (["--rounds", "8"], ["--baseline-version", "2.0"],
+                        ["--compare-on-demand", "--serial", "--profile-scans"],
+                        ["--compare", "old", "--compare-on-demand"],
                         ["--include-on-demand", "--compare", "old"],
                         ["--include-on-demand", "--toggle", sample.STATS],
                         ["--include-on-demand", "--suite", "projections"], ["--sample-memory"],

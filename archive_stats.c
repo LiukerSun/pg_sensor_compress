@@ -10,6 +10,7 @@
 #include "codec.h"
 
 #include "access/stratnum.h"
+#include "access/attmap.h"
 #include "catalog/dependency.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
@@ -54,6 +55,8 @@ typedef struct
     Query *hot;
     Query *cold;
     Query *partials;
+    AttrMap *input_map;
+    bool integer_totals;
     FuncExpr *unnest;
     FuncExpr *read;
     Var *stats;
@@ -73,6 +76,8 @@ typedef struct
 } Archive;
 
 enum Field { NVALUES, LOW, HIGH, TOTAL };
+
+static void project_aggregate_input(Archive *a, Query *q);
 
 static bool
 simple_select(Query *q)
@@ -698,9 +703,9 @@ aggregate(Aggref *source, Oid fn, Oid type, Expr *value)
     return (Expr *) agg;
 }
 
-/* Replace the LATERAL reader by a one-row subquery over that same reader.
- * Its input is exactly one block. The native aggregate owns its transition
- * state and the FunctionScan can spill its block tuplestore under work_mem.
+/* Replace the LATERAL reader by a one-row subquery for each block. It
+ * either reads exact integer totals or uses native aggregate transitions
+ * over a FunctionScan whose tuplestore can spill under work_mem.
  * The WHERE clause is safe here only after time_bounds() has accepted it.
  * The reader is RTE 1 inside the subquery, just like the caller's view. */
 static void
@@ -737,6 +742,7 @@ begin_block_aggregate(Archive *a, Query *q)
                                  makeTargetEntry(out, te->resno, te->resname, false));
     }
     a->partials = sub;
+    project_aggregate_input(a, q);
 }
 
 static void
@@ -746,6 +752,20 @@ finish_block_aggregate(Archive *a)
     RangeTblEntry *rows = rt_fetch(2, a->cold->rtable);
     ParseNamespaceItem *item;
 
+    /* Only remap local reader Vars. Keep the outer block arguments and
+     * the target positions used by the UNION and time witness intact. */
+    if (a->input_map && !a->integer_totals)
+    {
+        bool whole = false;
+
+        a->partials->targetList = (List *) map_variable_attnos(
+            (Node *) a->partials->targetList, 1, 0, a->input_map, InvalidOid, &whole);
+        a->partials->jointree->quals = map_variable_attnos(
+            a->partials->jointree->quals, 1, 0, a->input_map, InvalidOid, &whole);
+        Assert(!whole);
+    }
+    if (a->input_map)
+        free_attrmap(a->input_map);
     /* All arguments referencing the block table are now outer Vars. */
     IncrementVarSublevelsUp((Node *) a->read, 1, 0);
     item = addRangeTableEntryForSubquery(state, a->partials,
@@ -762,7 +782,13 @@ block_partial(Archive *a, Aggref *source, int att, enum Field f, Oid type)
     Expr *out;
     int pos = list_length(a->partials->targetList) + 1;
 
-    if (att == 0)
+    if (a->integer_totals)
+    {
+        Assert(att > 0 && (f == TOTAL || f == NVALUES));
+        out = (Expr *) makeVar(1, a->input_map->attnums[att-1] + (f == TOTAL),
+                                type, -1, InvalidOid, 0);
+    }
+    else if (att == 0)
         out = cast_value((Expr *) copyObject(source), INT4OID);
     else
     {
@@ -796,8 +822,13 @@ partial(Archive *a, Aggref *source, int att, enum Field f, Oid type)
 {
     Expr *block;
     Expr *hot = one_row(a->hot, att, f, type);
-    Expr *raw = a->partials ? block_partial(a, source, att, f, type)
-                            : one_row(a->cold, att, f, type);
+    Expr *raw;
+
+    /* A summary represents the entire block. COUNT(*) still counts rows. */
+    if (a->integer_totals && att == 0)
+        return slot(a, hot, (Expr *) copyObject(a->nrows));
+    raw = a->partials ? block_partial(a, source, att, f, type)
+                      : one_row(a->cold, att, f, type);
 
     if (f == NVALUES && (att == 0 || att == a->time_att))
         block = (Expr *) copyObject(a->nrows);
@@ -886,8 +917,12 @@ rewrite_aggregates(Query *q, Archive a)
         a.whole = makeBoolConst(true, false);
 
     /* An unqualified header-only query never needs to decode a block. */
-    if (!a.unnest && (a.needed || q->jointree->quals))
-        begin_block_aggregate(&a, q);
+    if (!a.unnest)
+    {
+        lfirst(list_nth_cell(a.read->args, 8)) = copyObject(a.whole);
+        if (a.needed || q->jointree->quals)
+            begin_block_aggregate(&a, q);
+    }
 
     foreach(lc, q->targetList)
     {
@@ -905,7 +940,7 @@ rewrite_aggregates(Query *q, Archive a)
     }
     if (!a.unnest)
     {
-        lfirst(list_nth_cell(a.read->args, 8)) = copyObject(a.whole);
+        /* Lift the reader's outer Vars only after copying the time witness. */
         if (a.partials)
             finish_block_aggregate(&a);
         return true;
@@ -1263,25 +1298,130 @@ push_filters(Query *q, Archive *a)
         a->text_bounds = NIL;
 }
 
-/* The new reader belongs to 1.8. Older SQL installations and roles without
- * EXECUTE on either reader keep the original function and privilege checks. */
+/* Older SQL installations and roles without EXECUTE on either reader
+ * keep the original function and privilege checks. */
 static Oid
-project_reader(Archive *a)
+project_reader(Archive *a, const char *aggregate_name)
 {
     Oid types[] = {BYTEAOID, ANYARRAYOID, INT4OID, BYTEAOID, INT8ARRAYOID, TEXTARRAYOID};
+    Oid aggtypes[] = {BYTEAOID, ANYARRAYOID, INT4OID, BYTEAOID, BOOLOID};
+    const char *name = aggregate_name ? aggregate_name : "_archive_project";
     Oid fn;
 
-    if (a->unnest || list_length(a->read->args) != 12 ||
+    if (a->unnest || (!aggregate_name && list_length(a->read->args) != 12) ||
         list_nth_node(Const, a->read->args, 7)->constisnull)
         return InvalidOid;
-    fn = LookupFuncName(list_make2(makeString("sensor_compress"),
-                                   makeString("_archive_project")), lengthof(types), types, true);
+    fn = LookupFuncName(list_make2(makeString("sensor_compress"), makeString(pstrdup(name))),
+                        aggregate_name ? lengthof(aggtypes) : lengthof(types),
+                        aggregate_name ? aggtypes : types, true);
     if (!OidIsValid(fn) ||
         getExtensionOfObject(ProcedureRelationId, fn) != get_extension_oid("sensor_compress", true) ||
         object_aclcheck(ProcedureRelationId, a->read->funcid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK ||
         object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
         return InvalidOid;
     return fn;
+}
+
+static AttrNumber
+project_attribute(RangeTblFunction *rtf, String *name, Oid type, int32 typmod, Oid collation)
+{
+    rtf->funccolnames = lappend(rtf->funccolnames, name);
+    rtf->funccoltypes = lappend_oid(rtf->funccoltypes, type);
+    rtf->funccoltypmods = lappend_int(rtf->funccoltypmods, typmod);
+    rtf->funccolcollations = lappend_oid(rtf->funccolcollations, collation);
+    return ++rtf->funccolcount;
+}
+
+static AttrNumber
+project_var(RangeTblEntry *rows, RangeTblFunction *rtf, Var *v)
+{
+    return project_attribute(rtf, list_nth(rows->eref->colnames, v->varattno - 1),
+                             v->vartype, v->vartypmod, v->varcollid);
+}
+
+/* Only unfiltered, built-in integer counts, sums and averages can share
+ * a single exact pair per column. Keep native transitions for all others. */
+static bool
+can_sum_integers(Query *q)
+{
+    ListCell *lc;
+
+    if (q->jointree->quals)
+        return false;
+    foreach(lc, q->targetList)
+    {
+        Aggref *agg = castNode(Aggref, lfirst_node(TargetEntry, lc)->expr);
+
+        switch (agg->aggfnoid)
+        {
+            case F_COUNT_: case F_COUNT_ANY:
+            case F_SUM_INT2: case F_SUM_INT4: case F_SUM_INT8:
+            case F_AVG_INT2: case F_AVG_INT4: case F_AVG_INT8:
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+static void
+project_aggregate_input(Archive *a, Query *q)
+{
+    List *args = a->read->args;
+    Const *mask = list_nth_node(Const, args, 7);
+    RangeTblEntry *rows = linitial_node(RangeTblEntry, a->partials->rtable);
+    RangeTblFunction *rtf = linitial_node(RangeTblFunction, rows->functions);
+    bytea *bits;
+    bool totals;
+    Oid fn;
+    int width, count = 0;
+
+    if (mask->constisnull)
+        return;
+    bits = DatumGetByteaP(mask->constvalue);
+    width = VARSIZE(bits) - VARHDRSZ;
+    totals = can_sum_integers(q);
+    for (int i = 0; i < width; ++i)
+    {
+        if (!VARDATA(bits)[i])
+            continue;
+        ++count;
+        if (!sc_integer_type(list_nth_oid(a->op->colTypes, i)))
+            totals = false;
+    }
+    if (count * 2 > MaxTupleAttributeNumber)
+        totals = false;
+    if (!count || (!totals && count == width))
+        return;
+    fn = project_reader(a, totals ? "_archive_integer_totals" : "_archive_aggregate_rows");
+    if (!OidIsValid(fn))
+        return;
+    a->integer_totals = totals;
+    a->partials->hasAggs = !totals;
+    a->input_map = make_attrmap(width);
+    rtf->funccolcount = 0;
+    for (int i = 0; i < width; ++i)
+    {
+        TargetEntry *te;
+
+        if (!VARDATA(bits)[i])
+            continue;
+        if (totals)
+        {
+            a->input_map->attnums[i] = project_attribute(
+                rtf, makeString(psprintf("n_%d", i+1)), INT4OID, -1, InvalidOid);
+            project_attribute(rtf, makeString(psprintf("sum_%d", i+1)), NUMERICOID, -1, InvalidOid);
+            continue;
+        }
+        te = list_nth_node(TargetEntry, a->cold->targetList, i);
+        a->input_map->attnums[i] = project_var(rows, rtf, castNode(Var, te->expr));
+    }
+    rows->eref->colnames = list_copy(rtf->funccolnames);
+    a->read->funcid = fn;
+    a->read->funcresulttype = RECORDOID;
+    a->read->args = list_make5(linitial(args), lsecond(args), list_nth(args, 3),
+                               mask, list_nth(args, 8));
 }
 
 /* Compact parallel target, name, type, typmod and collation lists in the
@@ -1416,13 +1556,8 @@ project_rows(Archive *a)
             te->expr = (Expr *) makeNullConst(v->vartype, v->vartypmod, v->varcollid);
             continue;
         }
-        rtf->funccolnames = lappend(rtf->funccolnames,
-                                    list_nth(rows->eref->colnames, v->varattno - 1));
-        rtf->funccoltypes = lappend_oid(rtf->funccoltypes, v->vartype);
-        rtf->funccoltypmods = lappend_int(rtf->funccoltypmods, v->vartypmod);
-        rtf->funccolcollations = lappend_oid(rtf->funccolcollations, v->varcollid);
         v->varnosyn = v->varno;
-        v->varattno = v->varattnosyn = ++rtf->funccolcount;
+        v->varattno = v->varattnosyn = project_var(rows, rtf, v);
     }
     rows->eref->colnames = list_copy(rtf->funccolnames);
     /* The matched CROSS JOIN has no quals or references to its join RTE.
@@ -1453,7 +1588,7 @@ archive_planner(Query *parse, const char *text, int options, ParamListInfo param
             if (!(enable_archive_stats && candidate->hasAggs && simple_select(candidate) &&
                   rewrite_aggregates(candidate, a)))
             {
-                a.project_func = project_reader(&a);
+                a.project_func = project_reader(&a, NULL);
                 if (candidate->jointree->quals)
                 {
                     if (enable_archive_stats && !contain_volatile_functions(candidate->jointree->quals))

@@ -69,6 +69,39 @@ DO $$ BEGIN
 END $$;
 -- A single missing field must not make a block disappear.
 UPDATE events_sc_blocks SET column_stats=column_stats-'v' WHERE first_time=8;
+ALTER EXTENSION sensor_compress UPDATE TO '1.8.1';
+DO $$ DECLARE total bigint; m jsonb; BEGIN
+    PERFORM sensor_compress.archive_metrics(true);
+    SELECT sum(v) INTO total FROM events_all;
+    ASSERT total = (SELECT sum(v) FROM reference);
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'emitted_rows')::int=7 AND (m->>'emitted_fields')::int=63,m::text;
+END $$;
+ALTER EXTENSION sensor_compress UPDATE TO '1.8.2';
+-- Upgrade existing views in place. Only three blocks need v, including
+-- one with incomplete metadata and one with entirely NULL values.
+DO $$ DECLARE got record; want record; m jsonb; BEGIN
+    PERFORM sensor_compress.archive_metrics(true);
+    SELECT count(*),sum(v),avg(v),count(v) INTO got FROM events_all;
+    SELECT count(*),sum(v),avg(v),count(v) INTO want FROM reference;
+    ASSERT got IS NOT DISTINCT FROM want;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'placeholders')::int=2 AND (m->>'summarized_rows')::int=7 AND
+           (m->>'emitted_rows')::int=3 AND (m->>'emitted_fields')::int=6,m::text;
+    SELECT count(*),sum(v),avg(v),count(v),min(v),max(v) INTO got FROM events_all;
+    SELECT count(*),sum(v),avg(v),count(v),min(v),max(v) INTO want FROM reference;
+    ASSERT got IS NOT DISTINCT FROM want;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'projected_blocks')::int=5 AND (m->>'placeholders')::int=2 AND
+           (m->>'emitted_rows')::int=7 AND (m->>'emitted_fields')::int=7 AND
+           (m#>>'{columns,3,decoded}')::int=3,m::text;
+    SET LOCAL sensor_compress.enable_archive_projection=off;
+    EXECUTE 'SELECT count(*),sum(v),avg(v),count(v),min(v),max(v) FROM events_all' INTO got;
+    ASSERT got IS NOT DISTINCT FROM want;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'projected_blocks')::int=0 AND (m->>'emitted_fields')::int=63,m::text;
+    SET LOCAL sensor_compress.enable_archive_projection=on;
+END $$;
 DO $$
 DECLARE
     lo bigint;
@@ -87,6 +120,7 @@ BEGIN
     ASSERT got IS NOT DISTINCT FROM want;
     m := sensor_compress.archive_metrics(true);
     ASSERT (m->>'blocks')::int=5 AND (m->>'placeholders')::int=2, m::text;
+    ASSERT (m->>'emitted_fields')::int=14, m::text;
     ASSERT (m->'columns' ?& ARRAY['1','3']) AND NOT (m->'columns' ?| ARRAY['2','4','5','6','7','8','9']), m::text;
     SELECT count(*) INTO n FROM events_all;
     ASSERT n=12;
@@ -104,7 +138,11 @@ BEGIN
     END LOOP;
     EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, FORMAT JSON)
              SELECT avg(v) FROM events_all' INTO plan;
+    ASSERT plan::text LIKE '%_archive_integer_totals%' AND plan::text LIKE '%__sc_partial_%';
+    EXECUTE 'EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, FORMAT JSON)
+             SELECT avg(v) FROM events_all WHERE ts>1' INTO plan;
     ASSERT plan::text LIKE '%__sc_block_%' AND plan::text LIKE '%__sc_partial_%';
+    ASSERT plan::text LIKE '%_archive_aggregate_rows%';
     -- Grouping, DISTINCT and FILTER retain the regular row path.
     SELECT count(DISTINCT device) INTO n FROM events_all;
     ASSERT n=4;
@@ -138,6 +176,76 @@ DO $$ DECLARE mean numeric; total bigint; BEGIN
     SELECT sum(v) INTO total FROM events_all;
     ASSERT total = (SELECT sum(v) FROM reference);
 END $$;
+
+-- Repeated aggregates share one transition per input column. Exercise
+-- both directions of bigint overflow, cancellation, all-NULLs and hot rows.
+CREATE TEMP TABLE readings(a smallint, label text, x bigint, ts int, b int, empty_col bigint);
+INSERT INTO readings VALUES
+    (1,'a',9223372036854775807,0,2147483647,NULL),
+    (1,'b',9223372036854775807,1,2147483647,NULL),
+    (2,'c',-9223372036854775808,2,NULL,NULL),
+    (3,'d',-9223372036854775808,3,-1,NULL),
+    (NULL,'e',-9223372036854775808,4,NULL,NULL),
+    (5,'f',-9223372036854775808,5,-1,NULL),
+    (6,'g',NULL,10,0,NULL);
+CREATE TEMP TABLE reading_ref AS TABLE readings;
+CALL sensor_compress.configure_archive('readings','ts',0,10,'s',true);
+DO $$ BEGIN ASSERT sensor_compress.compress_expired('readings')=7; END $$;
+INSERT INTO readings VALUES (1,'hot',42,NULL,1,NULL);
+INSERT INTO reading_ref TABLE readings;
+DO $$ DECLARE got record; want record; m jsonb; BEGIN
+    SELECT sum(b),count(*),avg(a),sum(x),avg(x),count(x),sum(a),avg(b),
+           sum(empty_col),count(empty_col),avg(empty_col) INTO want FROM reading_ref;
+    SET LOCAL sensor_compress.enable_archive_cache=on;
+    FOR i IN 1..3 LOOP
+        PERFORM sensor_compress.archive_metrics(true);
+        SELECT sum(b),count(*),avg(a),sum(x),avg(x),count(x),sum(a),avg(b),
+               sum(empty_col),count(empty_col),avg(empty_col) INTO got FROM readings_all;
+        ASSERT got IS NOT DISTINCT FROM want;
+        m:=sensor_compress.archive_metrics(true);
+        ASSERT (m->>'summarized_rows')::int=7 AND (m->>'emitted_rows')::int=2
+           AND (m->>'emitted_fields')::int=16 AND (i=1 OR (m->>'hits')::int=8),m::text;
+    END LOOP;
+    SET LOCAL sensor_compress.enable_archive_cache=off;
+    SELECT sum(x),count(*),avg(b),max(ts) INTO got FROM readings_all WHERE ts>0 AND ts<10;
+    SELECT sum(x),count(*),avg(b),max(ts) INTO want FROM reading_ref WHERE ts>0 AND ts<10;
+    ASSERT got IS NOT DISTINCT FROM want;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'summarized_rows')::int=0 AND (m->>'emitted_fields')::int=18,m::text;
+    -- Raw readers can be called directly. Check their output descriptor
+    -- even on a covered block, before writing a placeholder.
+    BEGIN
+        PERFORM * FROM readings_sc_blocks, LATERAL sensor_compress._archive_integer_totals(
+            payload,ARRAY[]::readings_sc_row[],row_count,decode('000001000000','hex'),true)
+            r(n int,s bigint);
+        RAISE EXCEPTION 'invalid total type accepted';
+    EXCEPTION WHEN invalid_binary_representation THEN NULL;
+    END;
+    BEGIN
+        PERFORM * FROM readings_sc_blocks, LATERAL sensor_compress._archive_integer_totals(
+            payload,ARRAY[]::readings_sc_row[],row_count,decode('000100000000','hex'),false)
+            r(n int,s numeric);
+        RAISE EXCEPTION 'noninteger input accepted';
+    EXCEPTION WHEN invalid_binary_representation THEN NULL;
+    END;
+END $$;
+SET LOCAL sensor_compress.enable_columnar_writes=off;
+INSERT INTO readings VALUES(7,'legacy',9223372036854775807,20,42,NULL);
+INSERT INTO reading_ref VALUES(7,'legacy',9223372036854775807,20,42,NULL);
+DO $$ DECLARE got record; want record; m jsonb; BEGIN
+    ASSERT sensor_compress.compress_expired('readings')=1;
+    PERFORM sensor_compress.archive_metrics(true);
+    SELECT sum(b),count(*),avg(a),sum(x),avg(x),count(x),sum(empty_col) INTO got FROM readings_all;
+    SELECT sum(b),count(*),avg(a),sum(x),avg(x),count(x),sum(empty_col) INTO want FROM reading_ref;
+    ASSERT got IS NOT DISTINCT FROM want;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'legacy')::int=1 AND (m->>'summarized_rows')::int=8,m::text;
+    DELETE FROM readings;
+    DELETE FROM readings_sc_blocks;
+    SELECT sum(x),count(*),count(x),avg(b) INTO got FROM readings_all;
+    ASSERT got IS NOT DISTINCT FROM ROW(NULL::numeric,0::bigint,0::bigint,NULL::numeric);
+END $$;
+SET LOCAL sensor_compress.enable_columnar_writes=on;
 
 -- Fresh bindings, legacy untyped parameters and a spilling per-block scan.
 CREATE TEMP TABLE samples(ts timestamptz, reading int, label text);
