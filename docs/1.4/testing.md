@@ -9,7 +9,7 @@ PR、主分支推送和手动运行发布工作流时执行构建和正确性检
 | 检查 | 通过条件 | 失败时的处理 |
 | --- | --- | --- |
 | 构建与安装 | 用目标 PostgreSQL 的 PGXS 编译，安装打出的包，实际扩展版本符合控制文件 | 核对主版本、架构、Zstandard 和安装目录 |
-| 功能回归 | 十个 SQL 套件均通过，无非预期错误 | 保存 `regression.diffs` 和数据库日志，阻止发布 |
+| 功能回归 | 十一个 SQL 套件均通过，无非预期错误 | 保存 `regression.diffs` 和数据库日志，阻止发布 |
 | 三库一致性 | 两档提交全部成功，按主键排序后所有字段与独立生成的期望值一致 | 记录失败组、批量、首个不同的 ID 和 SQLSTATE |
 | 同步压缩 | 本次归档行数等于本次插入行数，原表为空，块数与行数符合预期，再次调用返回 0 | 先查时间列、截止点、未提交事务及积压，不能漏算剩余数据 |
 | 性能结论 | 公布输入、各轮样本数、吞吐与延迟范围、并发方式、是否含提交与后台工作 | 环境不同或样本不足时单独列出，不直接横向推断 |
@@ -44,6 +44,7 @@ bash ci/check.sh "$out"
 | [archive_filters](../../sql/archive_filters.sql) | 过滤下推与执行器复核 | [archive_filters.out](../../expected/archive_filters.out) |
 | [archive_performance](../../sql/archive_performance.sql) | 设备索引、缓存和回退路径的正确性 | [archive_performance.out](../../expected/archive_performance.out) |
 | [archive_on_demand](../../sql/archive_on_demand.sql) | 按表统计策略、混合归档、部分块、NULL 和并行查询 | [archive_on_demand.out](../../expected/archive_on_demand.out) |
+| [archive_text](../../sql/archive_text.sql) | 文本过滤、按需输出列、排序规则、参数和旧块兼容 | [archive_text.out](../../expected/archive_text.out) |
 
 3. [对照脚本](../../ci/parity.py) 在 MySQL 8.0 和同一 PostgreSQL 集群的两个独立数据库中执行。一个 PG 库验证未启用插件，另一个启用当前扩展。每组各建两张新表，每张插入 200 行。逐行提交和每次 100 行分别产生 200 块和 2 块。
 4. 对三组结果统一时间格式、按主键排序、逐字段比较。每档输出行数和 SHA-256。任何一个进程非零退出都阻止发布。小样本只验证写入协议与无损性。

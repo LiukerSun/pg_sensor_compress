@@ -67,6 +67,7 @@ def prepare():
 PSQL = ["psql", "-Xwqt", "--csv", "-v", "ON_ERROR_STOP=1", "-d"]
 STATS = "sensor_compress.enable_archive_stats"
 WIDTHS = (1, 3, 10, 105)
+SCAN_QUERIES = (5, 11, 13, 21, 22, 23, 24, 25, 31, 34)
 
 
 def psql(db, sql):
@@ -413,6 +414,25 @@ def benchmark(report, sessions, lines, rounds, reference):
     }
 
 
+def profile_scans(report, sessions, lines):
+    """Replay the same pinned statements after timing, without changing the measured GUCs."""
+    for mode in ("on", "previous", "demand"):
+        if mode not in sessions:
+            continue
+        conn = sessions[mode]
+        conn.execute("SET sensor_compress.enable_archive_timing=on;")
+        for number in SCAN_QUERIES:
+            query = report["queries"][number - 1]
+            sql = lines[number - 1].replace(" FROM hits", " FROM hits_all")
+            conn.execute("SELECT sensor_compress.archive_metrics(true);")
+            digest = hashlib.sha256(conn.execute(sql)).hexdigest()
+            if digest != query["result_sha256"][mode]:
+                raise ValueError(f"Q{number} {mode} result changed during scan replay")
+            row = conn.execute("SELECT sensor_compress.archive_metrics(true);")
+            field, = next(csv.reader(io.StringIO(row.decode())))
+            query.setdefault("scan_metrics", {})[mode] = json.loads(field)
+
+
 def run(report, args, plain, archive, extra=None):
     previous = extra if args.compare else None
     demand = extra if args.include_on_demand else None
@@ -444,6 +464,11 @@ def run(report, args, plain, archive, extra=None):
             raise ValueError("Baseline row multiset mismatch")
         if report["previous"]["module"] == report["archive"]["module"]:
             raise ValueError("The two builds must load separate modules")
+        if args.profile_scans:
+            report["previous"]["block_digest"] = block_digest(previous)
+            report["archive"]["block_digest"] = block_digest(archive)
+            if report["previous"]["block_digest"] != report["archive"]["block_digest"]:
+                raise ValueError("Version comparison requires identical compressed blocks")
         report["previous_space_saved"] = 1 - report["previous"]["total_bytes"] / report["plain"]["total_bytes"]
     lines = Path("queries.sql").read_text(encoding="utf-8").splitlines()
     if len(lines) != 43:
@@ -463,7 +488,14 @@ def run(report, args, plain, archive, extra=None):
         if args.serial:
             for conn in sessions.values():
                 conn.execute("SET max_parallel_workers_per_gather=0;")
+        if args.profile_scans:
+            for mode, conn in sessions.items():
+                if mode != "plain":
+                    conn.execute("SET sensor_compress.enable_archive_cache=off; "
+                                 "SET sensor_compress.enable_archive_timing=off;")
         benchmark(report, sessions, lines, args.rounds, "previous" if previous else "off")
+        if args.profile_scans:
+            profile_scans(report, sessions, lines)
     if args.sample_memory:
         report["aggregate_memory"] = {
             "on": aggregate_memory(report, archive, "on", report["archive"], lines),
@@ -492,6 +524,8 @@ def arguments(argv=None):
     parser.add_argument("--sample-memory", action="store_true",
                         help="replay Q3/Q4 concurrently on an isolated local Linux PostgreSQL instance")
     parser.add_argument("--profile-decoder", action="store_true", help="probe legacy row-array payloads")
+    parser.add_argument("--profile-scans", action="store_true",
+                        help="replay selected ClickBench scans with column counters and phase timing")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     if args.rounds < 9:
@@ -500,6 +534,8 @@ def arguments(argv=None):
         parser.error("--baseline-version requires --compare")
     if args.include_on_demand and args.suite != "clickbench":
         parser.error("--include-on-demand requires --suite clickbench")
+    if args.profile_scans and (args.suite != "clickbench" or not args.serial or args.toggle):
+        parser.error("--profile-scans requires serial ClickBench without a custom toggle")
     if args.sample_memory and (not args.include_on_demand or not sys.platform.startswith("linux")):
         parser.error("--sample-memory requires --include-on-demand on Linux")
     return args

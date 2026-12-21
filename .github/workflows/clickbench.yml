@@ -41,7 +41,7 @@ jobs:
               cd /tmp/clickbench
               install -m 644 /inputs/create.sql /inputs/queries.sql /inputs/hits.tsv .
               runuser -u postgres -- python3 -B /tmp/build/benchmarks/clickbench/sample.py \
-                --suite clickbench --rounds 9 --serial --include-on-demand --candidate-version "$EXT_VERSION" \
+                --suite clickbench --rounds 9 --serial --include-on-demand --profile-scans --candidate-version "$EXT_VERSION" \
                 --output sample.json
               install -m 644 sample.json /reports/sample.json
             '

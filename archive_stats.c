@@ -17,6 +17,7 @@
 #include "access/htup_details.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_operator_d.h"
+#include "miscadmin.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_func.h"
 #include "commands/extension.h"
@@ -30,6 +31,7 @@
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
 #include "rewrite/rewriteManip.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -63,6 +65,8 @@ typedef struct
     int device_att;
     Var *device_ids;
     Oid key_func;
+    Oid project_func;
+    List *text_bounds;
     Node *whole;
     Node *overlap;
     Bitmapset *needed;
@@ -981,7 +985,7 @@ int8_const(int64 value)
                               Int64GetDatum(value), false, FLOAT8PASSBYVAL);
 }
 
-/* PostgreSQL relabels varchar as text for built-in equality. Only
+/* PostgreSQL relabels varchar as text for built-in text operators. Only
  * remove this binary-compatible implicit cast, never a transformation. */
 static Node *
 text_arg(Node *node)
@@ -1002,6 +1006,31 @@ bytewise_eq(Oid op, Oid collation)
 {
     return OidIsValid(collation) && get_opcode(op) == F_TEXTEQ &&
         get_collation_isdeterministic(collation);
+}
+
+/* Keep the actual operand, including an implicit varchar-to-text cast,
+ * for each execution. A device fingerprint cannot prove inequality. */
+static Expr *
+text_filter(Archive *a, Oid oid, Oid collation, Node *arg, int *strategy)
+{
+    Node *bound = text_arg(arg);
+    int index = list_length(a->text_bounds);
+
+    if (!OidIsValid(a->project_func) || index >= SC_MAX_FILTERS ||
+        !OidIsValid(collation) || !get_collation_isdeterministic(collation) ||
+        exprType(arg) != TEXTOID ||
+        !(IsA(bound, Const) || (IsA(bound, Param) &&
+                                ((Param *) bound)->paramkind == PARAM_EXTERN)))
+        return NULL;
+    switch (get_opcode(oid))
+    {
+        case F_TEXTNE: *strategy = SC_TEXT_NE; break;
+        case F_TEXTLIKE: *strategy = SC_TEXT_LIKE; break;
+        case F_TEXTNLIKE: *strategy = SC_TEXT_NOT_LIKE; break;
+        default: return NULL;
+    }
+    a->text_bounds = lappend(a->text_bounds, copyObject(arg));
+    return int8_const(index);
 }
 
 static Expr *
@@ -1140,7 +1169,7 @@ collect_filters(Archive *a, Node *expr, List **program, Node **devices)
         Oid oid = op->opno;
         Oid family;
         Oid type;
-        Node *left, *right;
+        Node *left, *right, *operand;
 
         if (list_length(op->args) != 2 || oid >= FirstNormalObjectId)
             return false;
@@ -1149,33 +1178,43 @@ collect_filters(Archive *a, Node *expr, List **program, Node **devices)
         if (IsA(left, Var))
         {
             v = (Var *) left;
-            bound = right;
+            operand = lsecond(op->args);
         }
         else if (IsA(right, Var))
         {
             v = (Var *) right;
-            bound = left;
+            operand = linitial(op->args);
             oid = get_commutator(oid);
         }
         else
             return false;
+        bound = text_arg(operand);
         type = exprType(bound);
         if (!OidIsValid(oid) || oid >= FirstNormalObjectId)
             return false;
         if (sc_text_type(v->vartype))
         {
-            if (v->varattno != a->device_att || !sc_text_type(type) ||
-                !bytewise_eq(oid, op->inputcollid))
+            if (!sc_text_type(type))
                 return false;
+            if (v->varattno == a->device_att && bytewise_eq(oid, op->inputcollid))
+            {
+                strategy = BTEqualStrategyNumber;
+                key = filter_key(a, bound);
+            }
+            else
+                key = text_filter(a, oid, op->inputcollid, operand, &strategy);
         }
-        else if (!sc_ordered_type(v->vartype) ||
-                 (type != v->vartype && !(sc_integer_type(type) && sc_integer_type(v->vartype))))
-            return false;
-        family = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
-        strategy = get_op_opfamily_strategy(oid, family);
-        if (strategy < BTLessStrategyNumber || strategy > BTGreaterStrategyNumber)
-            return false;
-        key = filter_key(a, bound);
+        else
+        {
+            if (!sc_ordered_type(v->vartype) ||
+                (type != v->vartype && !(sc_integer_type(type) && sc_integer_type(v->vartype))))
+                return false;
+            family = lookup_type_cache(v->vartype, TYPECACHE_BTREE_OPFAMILY)->btree_opf;
+            strategy = get_op_opfamily_strategy(oid, family);
+            if (strategy < BTLessStrategyNumber || strategy > BTGreaterStrategyNumber)
+                return false;
+            key = filter_key(a, bound);
+        }
         if (!key)
             return false;
     }
@@ -1220,6 +1259,93 @@ push_filters(Query *q, Archive *a)
     mask = list_nth_node(Const, a->read->args, 7);
     if (safe && program && enable_late && !mask->constisnull)
         lfirst(list_nth_cell(a->read->args, 9)) = int8_array(program);
+    else
+        a->text_bounds = NIL;
+}
+
+/* The new reader belongs to 1.8. Older SQL installations and roles without
+ * EXECUTE on either reader keep the original function and privilege checks. */
+static Oid
+project_reader(Archive *a)
+{
+    Oid types[] = {BYTEAOID, ANYARRAYOID, INT4OID, BYTEAOID, INT8ARRAYOID, TEXTARRAYOID};
+    Oid fn;
+
+    if (a->unnest || list_length(a->read->args) != 12 ||
+        list_nth_node(Const, a->read->args, 7)->constisnull)
+        return InvalidOid;
+    fn = LookupFuncName(list_make2(makeString("sensor_compress"),
+                                   makeString("_archive_project")), lengthof(types), types, true);
+    if (!OidIsValid(fn) ||
+        getExtensionOfObject(ProcedureRelationId, fn) != get_extension_oid("sensor_compress", true) ||
+        object_aclcheck(ProcedureRelationId, a->read->funcid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK ||
+        object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+        return InvalidOid;
+    return fn;
+}
+
+/* Describe only the selected columns to FunctionScan. Unreferenced slots
+ * in the UNION keep their original types without widening each stored row. */
+static void
+project_rows(Archive *a)
+{
+    RangeTblEntry *rows = rt_fetch(2, a->cold->rtable);
+    RangeTblFunction *rtf = linitial_node(RangeTblFunction, rows->functions);
+    JoinExpr *join = linitial_node(JoinExpr, a->cold->jointree->fromlist);
+    List *args = a->read->args;
+    Const *mask = list_nth_node(Const, args, 7);
+    const char *selected = VARDATA(DatumGetByteaP(mask->constvalue));
+    int width = list_length(a->cold->targetList);
+    int count = 0;
+    Expr *bounds;
+    ListCell *cell;
+
+    for (int i = 0; i < width; ++i)
+        count += selected[i] != 0;
+    if (!count || (count == width && !a->text_bounds))
+        return;
+    if (a->text_bounds)
+    {
+        ArrayExpr *array = makeNode(ArrayExpr);
+
+        array->array_typeid = TEXTARRAYOID;
+        array->array_collid = DEFAULT_COLLATION_OID;
+        array->element_typeid = TEXTOID;
+        array->elements = a->text_bounds;
+        array->location = -1;
+        bounds = (Expr *) array;
+    }
+    else
+        bounds = (Expr *) makeNullConst(TEXTARRAYOID, -1, DEFAULT_COLLATION_OID);
+    a->read->funcid = a->project_func;
+    a->read->funcresulttype = RECORDOID;
+    a->read->args = list_make5(linitial(args), lsecond(args), list_nth(args, 3),
+                               mask, list_nth(args, 9));
+    a->read->args = lappend(a->read->args, bounds);
+    rtf->funccolcount = 0;
+    foreach(cell, a->cold->targetList)
+    {
+        TargetEntry *te = lfirst_node(TargetEntry, cell);
+        Var *v = (Var *) te->expr;
+
+        if (!selected[v->varattno - 1])
+        {
+            te->expr = (Expr *) makeNullConst(v->vartype, v->vartypmod, v->varcollid);
+            continue;
+        }
+        rtf->funccolnames = lappend(rtf->funccolnames,
+                                    list_nth(rows->eref->colnames, v->varattno - 1));
+        rtf->funccoltypes = lappend_oid(rtf->funccoltypes, v->vartype);
+        rtf->funccoltypmods = lappend_int(rtf->funccoltypmods, v->vartypmod);
+        rtf->funccolcollations = lappend_oid(rtf->funccolcollations, v->varcollid);
+        v->varnosyn = v->varno;
+        v->varattno = v->varattnosyn = ++rtf->funccolcount;
+    }
+    rows->eref->colnames = list_copy(rtf->funccolnames);
+    /* The matched CROSS JOIN has no quals or references to its join RTE.
+     * Keep both inputs and their indexes, discard the old alias mapping. */
+    a->cold->jointree->fromlist = list_make2(join->larg, join->rarg);
+    a->cold->rtable = list_truncate(a->cold->rtable, 2);
 }
 
 static PlannedStmt *
@@ -1240,11 +1366,17 @@ archive_planner(Query *parse, const char *text, int options, ParamListInfo param
         {
             project_columns(candidate, &a);
             if (!(enable_archive_stats && candidate->hasAggs && simple_select(candidate) &&
-                  rewrite_aggregates(candidate, a)) && candidate->jointree->quals)
+                  rewrite_aggregates(candidate, a)))
             {
-                if (enable_archive_stats && !contain_volatile_functions(candidate->jointree->quals))
-                    a.cold->jointree->quals = block_filter(&a, candidate->jointree->quals);
-                push_filters(candidate, &a);
+                a.project_func = project_reader(&a);
+                if (candidate->jointree->quals)
+                {
+                    if (enable_archive_stats && !contain_volatile_functions(candidate->jointree->quals))
+                        a.cold->jointree->quals = block_filter(&a, candidate->jointree->quals);
+                    push_filters(candidate, &a);
+                }
+                if (OidIsValid(a.project_func))
+                    project_rows(&a);
             }
             parse = candidate;
         }
@@ -1277,7 +1409,7 @@ archive_paths(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
         RangeTblFunction *rtf;
         FuncExpr *fn;
         Var *payload;
-        Node *stub;
+        bool projected;
         int workers;
 
         if (other->rtekind != RTE_FUNCTION || !other->lateral ||
@@ -1287,17 +1419,24 @@ archive_paths(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte)
         if (!IsA(rtf->funcexpr, FuncExpr))
             continue;
         fn = (FuncExpr *) rtf->funcexpr;
-        if ((list_length(fn->args) != 9 && list_length(fn->args) != 12) ||
+        projected = list_length(fn->args) == 6 &&
+            strcmp(get_func_name(fn->funcid), "_archive_project") == 0;
+        if ((!projected && ((list_length(fn->args) != 9 && list_length(fn->args) != 12) ||
+                            strcmp(get_func_name(fn->funcid), "_archive_rows"))) ||
             !IsA(linitial(fn->args), Var) ||
-            strcmp(get_func_name(fn->funcid), "_archive_rows") ||
             get_func_namespace(fn->funcid) != get_namespace_oid("sensor_compress", true))
             continue;
         payload = linitial_node(Var, fn->args);
-        stub = list_nth(fn->args, 8);
-        if (payload->varno != rti || payload->varattno != 7 || payload->varlevelsup ||
-            !IsA(stub, Const) || ((Const *) stub)->constisnull ||
-            DatumGetBool(((Const *) stub)->constvalue))
+        if (payload->varno != rti || payload->varattno != 7 || payload->varlevelsup)
             continue;
+        if (!projected)
+        {
+            Node *stub = list_nth(fn->args, 8);
+
+            if (!IsA(stub, Const) || ((Const *) stub)->constisnull ||
+                DatumGetBool(((Const *) stub)->constvalue))
+                continue;
+        }
         workers = Min(max_parallel_workers_per_gather, 4);
         workers = Min(workers, (int) Min(rel->rows / parallel_min_blocks + 1, 4));
         add_partial_path(rel, create_seqscan_path(root, rel, NULL, workers));

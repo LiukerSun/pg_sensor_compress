@@ -35,6 +35,7 @@ def check(source, restored, directory):
         CALL sensor_compress.configure_archive('events','ts',0,10,'s',on_demand_stats=>true);
         CALL sensor_compress.configure_device_index('events','device',true);
         SELECT sensor_compress.backfill_device_index('events',2);
+        ALTER EXTENSION sensor_compress UPDATE TO '1.8.0';
         """)
     digest = "SELECT md5(record_send(t)) FROM events_all AS t ORDER BY 1;"
     expected = sample.psql(source, digest.replace("events_all", "expected"))
@@ -102,6 +103,9 @@ def check(source, restored, directory):
             SET LOCAL ROLE {role};""")
         if reader.execute(aggregate) != writer.execute(aggregate):
             raise ValueError("View-only aggregate returned different data")
+        text_query = "SELECT ts,amount FROM events_all WHERE r LIKE '%a%' AND r <> '' ORDER BY ts;"
+        if reader.execute(text_query) != sample.psql(source, text_query.replace("events_all", "expected")):
+            raise ValueError("View-only filtered projection changed after restore")
         if reader.execute(digest) != writer.execute(digest) or reader.execute(filtered) != first + b"300,,new\n":
             raise ValueError("View-only reader returned different data")
         if reader.execute("""SELECT has_table_privilege('events_sc_blocks','select'),

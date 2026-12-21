@@ -1,0 +1,179 @@
+\set ECHO none
+\set ON_ERROR_STOP 1
+BEGIN;
+SET LOCAL client_min_messages=warning;
+SET LOCAL plpgsql.check_asserts=on;
+SET LOCAL max_parallel_workers_per_gather=0;
+SET LOCAL plan_cache_mode=force_generic_plan;
+CREATE EXTENSION sensor_compress VERSION '1.7.0';
+LOAD 'sensor_compress';
+CREATE TEMP TABLE docs(ts int, a text, b varchar(20), v int, note text);
+INSERT INTO docs VALUES
+    (0,'','中文',0,'zero'),(1,'ab%','中文',1,'one'),
+    (2,'ab_','中文',2,'two'),(3,'风车','甲',3,'three'),
+    (4,NULL,'甲',4,NULL),(5,'ab','中文',5,'five'),
+    (10,'A','',6,'six'),(11,'a',NULL,7,'seven'),(12,'雪','雪',8,'eight');
+CREATE TEMP TABLE ref AS TABLE docs;
+CALL sensor_compress.configure_archive('docs','ts',0,10,'s');
+DO $$ BEGIN
+    ASSERT sensor_compress.compress_expired('docs')=9;
+    PERFORM sensor_compress.archive_metrics(true);
+    PERFORM v FROM docs_all WHERE a LIKE '%b%';
+    ASSERT (sensor_compress.archive_metrics(true)->>'filter_blocks')::int=0;
+END $$;
+ALTER EXTENSION sensor_compress UPDATE TO '1.8.0';
+
+-- The stored view stays bound to the old reader. Only the planned scan
+-- receives a compact descriptor. Validate both matched and empty blocks.
+DO $$ DECLARE m jsonb; x text[]; BEGIN
+    PERFORM sensor_compress.archive_metrics(true);
+    SELECT array_agg(note ORDER BY ts) INTO x FROM docs_all
+        WHERE a LIKE 'a%' AND a NOT LIKE '%\_' AND b <> '' AND ts>=0;
+    ASSERT x=ARRAY['one','five'];
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'projected_blocks')::int=2 AND (m->>'filter_blocks')::int=2
+       AND (m->>'filter_output_rows')::int=2 AND (m->>'emitted_rows')::int=2
+       AND (m->>'emitted_fields')::int=8 AND (m#>>'{columns,5,restored}')::int=2
+       AND NOT m->'columns' ? '4',m::text;
+    PERFORM * FROM docs_all WHERE a LIKE '%nobody%';
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'empty_blocks')::int=2 AND (m->>'skipped_columns')::int=8
+       AND (m->>'emitted_rows')::int=0 AND (m->>'filter_columns')::int=2
+       AND (m#>>'{columns,2,decoded}')::int=2,m::text;
+    SELECT array_agg(note ORDER BY ts) INTO x FROM docs_all WHERE '' <> b AND a LIKE '风_';
+    ASSERT x=ARRAY['three'];
+    ASSERT (sensor_compress.archive_metrics(true)->>'filter_output_rows')::int=1;
+END $$;
+
+-- An invalid user-supplied record layout or text program must not reach
+-- the tuple builder. This entry point can be used outside of a view.
+DO $$ DECLARE bad bigint[]; BEGIN
+    FOREACH bad SLICE 1 IN ARRAY ARRAY[[2,9,-1],[2,9,1],[2,8,NULL],[2,11,0],[4,9,0]]::bigint[] LOOP
+        BEGIN
+            PERFORM * FROM docs_sc_blocks, LATERAL sensor_compress._archive_project(
+                payload,ARRAY[]::docs_sc_row[],row_count,decode('0001000100','hex'),
+                bad,ARRAY['%']) r(a text,v int);
+            RAISE EXCEPTION 'invalid text predicate accepted';
+        EXCEPTION WHEN invalid_binary_representation THEN NULL;
+        END;
+    END LOOP;
+    BEGIN
+        PERFORM * FROM docs_sc_blocks, LATERAL sensor_compress._archive_project(
+            payload,ARRAY[]::docs_sc_row[],row_count,decode('0001000000','hex'),
+            NULL,NULL) r(a int);
+        RAISE EXCEPTION 'invalid record accepted';
+    EXCEPTION WHEN invalid_binary_representation THEN NULL;
+    END;
+END $$;
+
+SET LOCAL sensor_compress.enable_archive_cache=on;
+PREPARE pick(varchar,text) AS SELECT array_agg(note ORDER BY ts)
+    FROM docs_all WHERE b LIKE $1 AND a <> $2;
+DO $$ DECLARE pattern text; got text[]; m jsonb; BEGIN
+    PERFORM sensor_compress.archive_metrics(true);
+    FOREACH pattern IN ARRAY ARRAY['中_',NULL,'_','%','','甲','中%'] LOOP
+        EXECUTE format('EXECUTE pick(%L,%L)',pattern,'ab') INTO got;
+        ASSERT got IS NOT DISTINCT FROM
+            (SELECT array_agg(note ORDER BY ts) FROM ref WHERE b LIKE pattern AND a <> 'ab');
+    END LOOP;
+    EXECUTE 'EXECUTE pick(''%'',NULL)' INTO got;
+    ASSERT got IS NULL;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'filter_blocks')::int=16 AND (m->>'hits')::int>0,m::text;
+    FOR i IN 1..4 LOOP
+        SELECT array_agg(note ORDER BY ts) INTO got FROM docs_all;
+        ASSERT got IS NOT DISTINCT FROM (SELECT array_agg(note ORDER BY ts) FROM ref);
+    END LOOP;
+    ASSERT (sensor_compress.archive_metrics(true)->>'tuple_hit_rows')::int>0;
+    SELECT array_agg(note ORDER BY ts) INTO got FROM docs_all WHERE b <> '甲';
+    ASSERT got IS NOT DISTINCT FROM (SELECT array_agg(note ORDER BY ts) FROM ref WHERE b <> '甲');
+END $$;
+DEALLOCATE pick;
+SET LOCAL sensor_compress.enable_archive_cache=off;
+
+-- A nondeterministic collation can equate different bytes. PostgreSQL 18
+-- supplies those semantics for both LIKE and inequality.
+DO $$ DECLARE x int[]; BEGIN
+    IF EXISTS (SELECT FROM pg_collation WHERE collprovider='i') THEN
+        CREATE COLLATION pg_temp.sc_casefold
+            (provider=icu,locale='und-u-ks-level2',deterministic=false);
+        CREATE TEMP TABLE words(ts int, label text COLLATE pg_temp.sc_casefold);
+        INSERT INTO words VALUES(1,'Ab'),(2,'ab'),(3,'B');
+        CALL sensor_compress.configure_archive('words','ts',0,100,'s');
+        ASSERT sensor_compress.compress_expired('words')=3;
+        PERFORM sensor_compress.archive_metrics(true);
+        SELECT array_agg(ts ORDER BY ts) INTO x FROM words_all WHERE label LIKE 'ab';
+        ASSERT x=ARRAY[1,2];
+        SELECT array_agg(ts) INTO x FROM words_all WHERE label <> 'ab';
+        ASSERT x=ARRAY[3];
+        ASSERT (sensor_compress.archive_metrics(true)->>'filter_blocks')::int=0;
+    END IF;
+END $$;
+
+-- Mixed legacy, columnar and live rows. Include custom escapes and unsupported
+-- expressions, grouping, a sort key outside the projection and a LIMIT.
+SET LOCAL sensor_compress.enable_columnar_writes=off;
+INSERT INTO docs VALUES(15,'ab%','中文',10,'legacy'),(NULL,'ab_','甲',11,'live');
+INSERT INTO ref TABLE docs;
+DO $$ DECLARE cond text; got text[]; want text[]; BEGIN
+    ASSERT sensor_compress.compress_expired('docs')=1;
+    FOREACH cond IN ARRAY ARRAY[
+        'a LIKE ''ab\%''','a LIKE ''ab!_'' ESCAPE ''!''','b LIKE ''_''',
+        'a NOT LIKE ''%b%''','b <> ''中文''','a LIKE ''%'' AND b IS NULL',
+        'a LIKE ''ab%'' AND b NOT LIKE ''甲'' AND v>=1',
+        'a ILIKE ''A%''','a LIKE ''a%'' OR b IS NULL','upper(a) LIKE ''A%''',
+        'a LIKE b','a <> b','a NOT LIKE ''%_''','a LIKE ''_%'' AND random()>=0'] LOOP
+        EXECUTE 'SELECT array_agg(note ORDER BY ts) FROM docs_all WHERE '||cond INTO got;
+        EXECUTE 'SELECT array_agg(note ORDER BY ts) FROM ref WHERE '||cond INTO want;
+        ASSERT got IS NOT DISTINCT FROM want,cond;
+    END LOOP;
+    SELECT array_agg(note ORDER BY ts) INTO got FROM docs_all WHERE a LIKE '%b%';
+    ASSERT got=ARRAY['one','two','five','legacy','live'];
+    ASSERT (sensor_compress.archive_metrics(true)->>'legacy')::int>0;
+    SELECT array_agg(b ORDER BY b COLLATE "C") INTO got FROM (SELECT b FROM docs_all
+        WHERE a <> '' GROUP BY b HAVING count(*)>1) s;
+    ASSERT got=ARRAY['中文','甲'];
+    SELECT note INTO cond FROM docs_all WHERE a LIKE '%b%' ORDER BY ts LIMIT 1;
+    ASSERT cond='one';
+    SET LOCAL sensor_compress.enable_archive_late_materialization=off;
+    PERFORM sensor_compress.archive_metrics(true);
+    SELECT note INTO cond FROM docs_all WHERE a LIKE '%b%' ORDER BY ts LIMIT 1;
+    ASSERT cond='one';
+    ASSERT (sensor_compress.archive_metrics(true)->>'filter_blocks')::int=0;
+    SET LOCAL sensor_compress.enable_archive_late_materialization=on;
+    SET LOCAL sensor_compress.enable_archive_projection=off;
+    SELECT array_agg(note ORDER BY ts) INTO got FROM docs_all WHERE a LIKE '%b%';
+    ASSERT got=ARRAY['one','two','five','legacy','live'];
+    ASSERT (sensor_compress.archive_metrics(true)->>'projected_blocks')::int=0;
+END $$;
+
+-- On a non-temporary table allow a parallel FunctionScan. The same
+-- ordered result must be available with or without workers.
+SET LOCAL sensor_compress.enable_archive_projection=on;
+SET LOCAL sensor_compress.enable_columnar_writes=on;
+SET LOCAL min_parallel_table_scan_size=0;
+SET LOCAL parallel_setup_cost=0;
+SET LOCAL parallel_tuple_cost=0;
+SET LOCAL max_parallel_workers_per_gather=2;
+CREATE TABLE sc_text_events(ts int, category text, unused text, message text);
+INSERT INTO sc_text_events
+    SELECT i,CASE WHEN i%3=0 THEN '' ELSE 'event' END,md5(i::text),'事件'||i
+    FROM generate_series(1,256) i;
+CREATE TEMP TABLE text_reference AS TABLE sc_text_events;
+CALL sensor_compress.configure_archive('sc_text_events','ts',0,4,'s',true);
+DO $$ BEGIN ASSERT sensor_compress.compress_expired('sc_text_events')=256; END $$;
+ALTER TABLE sc_text_events_sc_blocks SET (parallel_workers=2);
+ANALYZE sc_text_events_sc_blocks;
+DO $$ DECLARE want int[]; got int[]; BEGIN
+    SELECT array_agg(ts ORDER BY ts) INTO want FROM text_reference
+        WHERE message LIKE '事件1%' AND category <> '';
+    SELECT array_agg(ts ORDER BY ts) INTO got FROM sc_text_events_all
+        WHERE message LIKE '事件1%' AND category <> '';
+    ASSERT got=want;
+    SET LOCAL max_parallel_workers_per_gather=0;
+    SELECT array_agg(ts ORDER BY ts) INTO got FROM sc_text_events_all
+        WHERE message LIKE '事件1%' AND category <> '';
+    ASSERT got=want;
+END $$;
+ROLLBACK;
+\echo archive text filters and projected rows passed
