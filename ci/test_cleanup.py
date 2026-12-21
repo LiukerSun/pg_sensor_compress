@@ -32,6 +32,13 @@ class CleanupTest(unittest.TestCase):
         self.branch["commit"]["sha"] = "c"*40
         self.assertTrue(self.check())
 
+    def test_codex_branch(self):
+        name = "codex/1.8.0-text-filter-pushdown"
+        self.pr["head"]["ref"] = self.branch["name"] = name
+        self.assertIsNone(self.check())
+        self.branch["commit"]["sha"] = "c"*40
+        self.assertEqual(self.check(), "protected or changed since merge")
+
     def test_wrong_pr(self):
         for update in (dict(merged_at=None), dict(state="open"), dict(merge_commit_sha="d"*40),
                        dict(head=self.pr["head"] | {"repo": None}),
@@ -39,7 +46,8 @@ class CleanupTest(unittest.TestCase):
                        dict(base=self.pr["base"] | {"ref": "dev"})):
             with patch.dict(self.pr, update):
                 self.assertTrue(self.check())
-        for name in ("main", "develop", "release/1.4", "dev", "fix/foo;cmd"):
+        for name in ("main", "develop", "release/1.4", "dev", "fix/foo;cmd",
+                     "codex", "codex/", "codex-other/topic", "codex/foo;cmd"):
             with patch.dict(self.pr["head"], ref=name), patch.dict(self.branch, name=name):
                 self.assertTrue(self.check())
 

@@ -5,7 +5,7 @@ import re
 import subprocess
 
 
-DEVELOPMENT = re.compile(r"(?:feat|feature|fix|hotfix|perf|refactor|test|docs|ci|build|chore|dev)/[A-Za-z0-9._/-]+")
+DEVELOPMENT = re.compile(r"(?:feat|feature|fix|hotfix|perf|refactor|test|docs|ci|build|chore|dev|codex)/[A-Za-z0-9._/-]+")
 
 
 def candidate(pr, repo, sha, default, branches, opened):

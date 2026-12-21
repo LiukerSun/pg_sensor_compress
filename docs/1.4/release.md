@@ -93,7 +93,7 @@ sudo apt-get install ./postgresql-18-sensor-compress_*.deb
 
 [清理脚本](../../ci/cleanup.py)仅在 `main` 的发布任务成功后自动执行。先核对正式标签、发布提交、安装包和构建记录，再查这个提交唯一对应的已合并 PR。
 
-- 只清理同仓库、目标为 `main` 的分支。建议使用 `feat/`、`fix/`、`perf/`、`ci/`、`test/` 或 `docs/` 前缀。另支持 `feature/`、`hotfix/`、`refactor/`、`build/`、`chore/`、`dev/`。后缀使用英文字母、数字、点、下划线、连字符和斜杠。
+- 只清理同仓库、目标为 `main` 的分支。建议使用 `codex/`、`feat/`、`fix/`、`perf/`、`ci/`、`test/` 或 `docs/` 前缀。另支持 `feature/`、`hotfix/`、`refactor/`、`build/`、`chore/`、`dev/`。后缀使用英文字母、数字、点、下划线、连字符和斜杠。
 - 默认分支、受保护分支、外部仓库和仍被其他开放 PR 使用的分支保留。直接提交、PR 归属不唯一、已删除或合并后新增提交时跳过。执行删除时 Git 再比对远端提交，遇到并发推送则拒绝删除。
 - 检查 Actions 的清理记录。本地工作区需要单独同步。确认工作已完整合入且没有未提交修改，再按实际分支名执行以下命令。
 
