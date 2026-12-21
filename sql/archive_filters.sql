@@ -181,5 +181,75 @@ DO $$ DECLARE cond text; row record; a text[]; b text[]; n bigint; BEGIN
     SELECT count(*) INTO n FROM readings_all;
     ASSERT n=33 AND (sensor_compress.archive_metrics(true)->>'placeholders')::int=7;
 END $$;
+
+ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
+SET LOCAL sensor_compress.enable_columnar_writes=on;
+CREATE TEMP TABLE flags(ts bigint, flag smallint, k int, code bigint, note text);
+INSERT INTO flags VALUES
+    (0,-1,0,3000000000,'one'),(1,6,1,7,'two'),(2,NULL,2,7,NULL),
+    (10,3,0,-3000000000,'three'),(11,3,1,NULL,'four'),(12,0,NULL,3,'five');
+CREATE TEMP TABLE flags_ref AS TABLE flags;
+CALL sensor_compress.configure_archive('flags','ts',0,10,'s',true);
+DO $$ BEGIN ASSERT sensor_compress.compress_expired('flags')=6; END $$;
+INSERT INTO flags VALUES(NULL,6,2,7,'hot');
+INSERT INTO flags_ref TABLE flags;
+PREPARE keep_flags(int,int) AS SELECT array_agg(note ORDER BY ts) FROM flags_all
+    WHERE flag IN ($1,$2,NULL) AND 0 != k;
+DO $$ DECLARE vals text[]; ref text[]; cond text; m jsonb; bad bigint[]; BEGIN
+    FOR i IN 1..2 LOOP
+        PERFORM sensor_compress.archive_metrics(true);
+        EXECUTE 'EXECUTE keep_flags(-1,6)' INTO vals;
+        ASSERT vals=ARRAY['two','hot'];
+        m:=sensor_compress.archive_metrics(true);
+        ASSERT (m->>'filter_input_rows')::int=6 AND (m->>'filter_output_rows')::int=1
+           AND (m->>'empty_blocks')::int=1 AND (m#>>'{columns,5,restored}')::int=1,m::text;
+        EXECUTE 'EXECUTE keep_flags(3,NULL)' INTO vals;
+        ASSERT vals=ARRAY['four'];
+        SET LOCAL sensor_compress.enable_archive_cache=on;
+    END LOOP;
+    SET LOCAL sensor_compress.enable_archive_cache=off;
+    -- Filter flag in the reader, then recheck the original expression
+    -- including an indivisible OR and a function on another column.
+    PERFORM sensor_compress.archive_metrics(true);
+    SELECT array_agg(note ORDER BY ts) INTO vals FROM flags_all
+        WHERE flag = ANY('{3,3,6,NULL}'::int[]) AND (upper(note)='TWO' OR k=0);
+    ASSERT vals=ARRAY['two','three'];
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'filter_output_rows')::int=3 AND (m->>'filter_columns')::int=2,m::text;
+    FOREACH cond IN ARRAY ARRAY[
+        'flag <> 0', '0 <> flag', 'flag <> 9000000000', 'code <> -3000000000',
+        'flag IN (-1,6,NULL,6)', 'k = ANY(ARRAY[]::integer[])', 'flag IN (NULL,NULL)',
+        'k = ANY(''{0,NULL,2}''::bigint[])', 'code IN (7,3000000000,-3000000000)',
+        'flag IN (3,6) AND code IN (7,3) AND note <> ''''',
+        'k NOT IN (0,NULL)', 'flag = ANY(NULL::integer[])',
+        'k IN (0,1) OR flag IN (0,6)', 'flag IN (-1,k) AND code <> 3',
+        'flag <> 0 AND upper(note) LIKE ''T%''', 'k=0 AND (code=7 OR flag=3)',
+        'flag IN ('||(SELECT string_agg(i::text,',') FROM generate_series(1,33) i)||')'
+    ] LOOP
+        EXECUTE 'SELECT array_agg(note ORDER BY ts) FROM flags_all WHERE '||cond INTO vals;
+        EXECUTE 'SELECT array_agg(note ORDER BY ts) FROM flags_ref WHERE '||cond INTO ref;
+        ASSERT vals IS NOT DISTINCT FROM ref,cond;
+    END LOOP;
+    PERFORM sensor_compress.archive_metrics(true);
+    PERFORM note FROM flags_all WHERE flag <> 0 AND random()>=0;
+    PERFORM note FROM flags_all WHERE flag IN (0,3) OR code=7;
+    PERFORM note FROM flags_all WHERE flag NOT IN (0,3);
+    PERFORM note FROM flags_all WHERE flag IN (-1,k);
+    ASSERT (sensor_compress.archive_metrics(true)->>'filter_blocks')::int=0;
+    -- Direct SQL calls must not read beyond a malformed IN program.
+    FOREACH cond IN ARRAY ARRAY['2,12,1','2,12,-1','2,12,1,3,2','2,12,NULL',
+        '2,12,33,'||repeat('1,',32)||'1','5,11,0','5,12,1,0',repeat('2,11,0,',16)||'2,11,0']
+    LOOP
+        bad:=string_to_array(cond,',','NULL')::bigint[];
+        BEGIN
+            PERFORM * FROM flags_sc_blocks, LATERAL sensor_compress._archive_project(
+                payload,ARRAY[]::flags_sc_row[],row_count,decode('0101010101','hex'),bad,NULL)
+                r(ts bigint,flag smallint,k int,code bigint,note text);
+            RAISE EXCEPTION 'accepted bad program %',bad;
+        EXCEPTION WHEN invalid_binary_representation THEN NULL;
+        END;
+    END LOOP;
+END $$;
+DEALLOCATE keep_flags;
 ROLLBACK;
 \echo archive row filters and device index tests passed

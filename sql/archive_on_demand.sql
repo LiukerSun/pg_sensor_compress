@@ -78,6 +78,27 @@ DO $$ DECLARE total bigint; m jsonb; BEGIN
     ASSERT (m->>'emitted_rows')::int=7 AND (m->>'emitted_fields')::int=63,m::text;
 END $$;
 ALTER EXTENSION sensor_compress UPDATE TO '1.8.2';
+ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
+-- Only two shared slots, even for a long projection. Mix hot rows,
+-- precomputed blocks, missing statistics, and multiple result types.
+DO $$ DECLARE got record; want record; m jsonb; stmt text; BEGIN
+    SELECT 'SELECT sum(small),sum(-100 + small),sum(small + 3000000000),' ||
+           string_agg(format('sum(small + %s)', i), ',') || ' FROM ' INTO stmt
+        FROM generate_series(1,89) i;
+    EXECUTE stmt || 'reference' INTO want;
+    PERFORM sensor_compress.archive_metrics(true);
+    EXECUTE stmt || 'events_all' INTO got;
+    ASSERT got IS NOT DISTINCT FROM want;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'placeholders')::int=3 AND (m->>'summarized_rows')::int=6 AND
+           (m->>'emitted_fields')::int=4,m::text;
+    SET LOCAL sensor_compress.enable_archive_stats=off;
+    EXECUTE stmt || 'events_all' INTO got;
+    ASSERT got IS NOT DISTINCT FROM want;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'summarized_rows')::int=0,m::text;
+    SET LOCAL sensor_compress.enable_archive_stats=on;
+END $$;
 -- Upgrade existing views in place. Only three blocks need v, including
 -- one with incomplete metadata and one with entirely NULL values.
 DO $$ DECLARE got record; want record; m jsonb; BEGIN
@@ -240,10 +261,43 @@ DO $$ DECLARE got record; want record; m jsonb; BEGIN
     ASSERT got IS NOT DISTINCT FROM want;
     m:=sensor_compress.archive_metrics(true);
     ASSERT (m->>'legacy')::int=1 AND (m->>'summarized_rows')::int=8,m::text;
+    SELECT sum(4 + a), sum(a), sum(a + 2147450880), sum(a + -2147450880)
+        INTO got FROM readings_all;
+    SELECT sum(4 + a), sum(a), sum(a + 2147450880), sum(a + -2147450880)
+        INTO want FROM reading_ref;
+    ASSERT got IS NOT DISTINCT FROM want;
+    m:=sensor_compress.archive_metrics(true);
+    ASSERT (m->>'legacy')::int=1 AND (m->>'summarized_rows')::int=8,m::text;
+    SELECT sum(b + 3000000000), sum(3000000000 + b), sum(b) INTO got FROM readings_all;
+    SELECT sum(b + 3000000000), sum(3000000000 + b), sum(b) INTO want FROM reading_ref;
+    ASSERT got IS NOT DISTINCT FROM want;
+    -- A single unprovable addition or a filtered SUM must keep the entire
+    -- original target list. In particular, overflow precedes aggregation.
+    BEGIN
+        PERFORM sum(a+1),sum(b+1) FROM readings_all;
+        RAISE EXCEPTION 'missed int4 overflow';
+    EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
+    END;
+    BEGIN
+        PERFORM sum(a+1),sum(a+2147483647) FROM readings_all;
+        RAISE EXCEPTION 'missed int2 + int4 overflow';
+    EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
+    END;
+    SELECT sum(a+1),sum(a+1) FILTER (WHERE a=1),sum(DISTINCT a+2)
+        INTO got FROM readings_all;
+    SELECT sum(a+1),sum(a+1) FILTER (WHERE a=1),sum(DISTINCT a+2)
+        INTO want FROM reading_ref;
+    ASSERT got IS NOT DISTINCT FROM want;
     DELETE FROM readings;
     DELETE FROM readings_sc_blocks;
     SELECT sum(x),count(*),count(x),avg(b) INTO got FROM readings_all;
     ASSERT got IS NOT DISTINCT FROM ROW(NULL::numeric,0::bigint,0::bigint,NULL::numeric);
+    SELECT sum(a+2),sum(3000000000+a) INTO got FROM readings_all;
+    ASSERT got IS NOT DISTINCT FROM ROW(NULL::bigint,NULL::numeric);
+    INSERT INTO readings(ts) VALUES (NULL),(3);
+    ASSERT sensor_compress.compress_expired('readings')=1;
+    SELECT sum(a+2),sum(3000000000+a) INTO got FROM readings_all;
+    ASSERT got IS NOT DISTINCT FROM ROW(NULL::bigint,NULL::numeric);
 END $$;
 SET LOCAL sensor_compress.enable_columnar_writes=on;
 

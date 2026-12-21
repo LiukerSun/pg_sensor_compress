@@ -19,7 +19,7 @@ def archived():
 
 class ClickBenchReportTest(unittest.TestCase):
     def test_published_tables(self):
-        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2"):
+        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3"):
             with self.subTest(version=version):
                 folder = ROOT / "docs" / version / "benchmarks"
                 raw = (folder / "click.json.gz").read_bytes()
@@ -55,6 +55,33 @@ class ClickBenchReportTest(unittest.TestCase):
             if row.startswith("| Q") or row.startswith("| **Sum"):
                 self.assertIn(row.replace("Sum of medians", "合计"), report)
         return raw, versions
+
+    def test_shifted_sum_and_integer_filters(self):
+        default_raw, default = self.check_version_comparison("1.8.2", "1.8.3")
+        raw, demand = self.check_version_comparison("1.8.2", "1.8.3", on_demand=True)
+        self.assertEqual(default["previous"]["module_sha256"], demand["previous"]["module_sha256"])
+        self.assertEqual(default["queries"][29]["aggregate_metrics"]["on"]["placeholders"], 22)
+        self.assertEqual(demand["queries"][29]["aggregate_metrics"]["on"]["emitted_fields"], 44)
+        for query in default["queries"]:
+            query.pop("scan_metrics", None)
+        with self.assertRaisesRegex(ValueError, "Missing scan counters"):
+            render(default, "f" * 40)
+        for report, corrupt in [
+            (raw, lambda d: d["queries"][1]["scan_metrics"]["on"].update(emitted_rows=0)),
+            (raw, lambda d: d["queries"][7]["scan_metrics"]["on"].update(filter_output_rows=100000)),
+            (raw, lambda d: d["queries"][38]["scan_metrics"]["on"]["columns"].pop("7")),
+            (raw, lambda d: d["queries"][40]["scan_metrics"]["on"].update(skipped_columns=0)),
+            (raw, lambda d: d["queries"][29]["aggregate_metrics"]["on"].update(emitted_fields=100000)),
+            (raw, lambda d: d["queries"][29].pop("aggregate_plans")),
+            (default_raw, lambda d: d["queries"][29]["aggregate_metrics"]["on"].update(placeholders=0)),
+            (default_raw, lambda d: d["queries"][29]["aggregate_metrics"]["previous"].update(emitted_rows=22)),
+            (default_raw, lambda d: d["queries"][38]["scan_metrics"]["on"].update(blocks=22)),
+            (default_raw, lambda d: d["queries"][40].pop("scan_metrics")),
+        ]:
+            data = json.loads(report)
+            corrupt(data)
+            with self.subTest(corrupt=corrupt), self.assertRaises(ValueError):
+                render(data, "f" * 40)
 
     def test_integer_aggregate_evidence(self):
         _, default = self.check_version_comparison("1.8.1", "1.8.2")

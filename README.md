@@ -2,7 +2,7 @@
 
 PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的日志和事件表。应用照常用 `INSERT` 写入，近期明细和压缩后的历史数据都留在同一个数据库。
 
-[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [1.8.2 配置与升级](docs/1.8.2/README.md) · [历史文档](#历史文档)
+[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [1.8.3 配置与升级](docs/1.8.3/README.md) · [历史文档](#历史文档)
 
 ## 工作原理
 
@@ -16,9 +16,9 @@ PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的
 | `events_sc_blocks` | 存放压缩块、时间范围、行数和可选的数值列统计 |
 | `events_all` | 只读视图，查询原表和全部历史行 |
 
-加载模块后，查询可先筛选压缩块，读取过滤列，再还原命中行的其他字段。支持在读取时筛选[文本 `LIKE`、`NOT LIKE` 和 `<>`](docs/1.8.0/README.md#适用范围)。1.8.1 会先做开销较低的判断，后续过滤列只还原剩余候选行。设备分布稀疏时，可选用[整数或文本设备索引](docs/1.6.1/README.md#文本设备索引)跳过无关块。支持并行读取和可选的[会话缓存](docs/1.6.1/README.md#会话缓存)。
+加载模块后，查询可先筛选压缩块，读取过滤列，再还原命中行的其他字段。支持在读取时筛选[文本 `LIKE`、`NOT LIKE` 和 `<>`](docs/1.8.0/README.md#适用范围)。1.8.1 会先做开销较低的判断，后续过滤列只还原剩余候选行。1.8.3 还支持整数 `<>`、`IN` 和[部分 AND 条件下推](docs/1.8.3/README.md#行过滤)。设备分布稀疏时，可选用[整数或文本设备索引](docs/1.6.1/README.md#文本设备索引)跳过无关块。支持并行读取和可选的[会话缓存](docs/1.6.1/README.md#会话缓存)。
 
-默认归档时预计算数值列统计，加快简单的 `COUNT`、`SUM`、`MIN`、`MAX` 和 `AVG`。1.7.0 可[按表改为查询时计算](docs/1.7.0/README.md#配置示例)。已有统计继续使用。1.8.2 可在读取器内[按块汇总整数](docs/1.8.2/README.md#执行路径)，带时间条件的简单聚合只传递所需列。
+默认归档时预计算数值列统计，加快简单的 `COUNT`、`SUM`、`MIN`、`MAX` 和 `AVG`。1.7.0 可[按表改为查询时计算](docs/1.7.0/README.md#配置示例)。已有统计继续使用。1.8.2 可在读取器内[按块汇总整数](docs/1.8.2/README.md#执行路径)，带时间条件的简单聚合只传递所需列。1.8.3 对符合条件的 [`SUM(x + 常量)`](docs/1.8.3/README.md#同列求和) 共享同一列的总和与非空计数。
 
 ## 快速开始
 
@@ -31,7 +31,7 @@ make PG_CONFIG="$PG_CONFIG" with_llvm=no
 sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```
 
-连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[查看升级步骤](docs/1.8.2/README.md#安装和升级)。
+连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[查看升级步骤](docs/1.8.3/README.md#安装和升级)。
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS sensor_compress;
@@ -59,17 +59,16 @@ ROLLBACK;
 
 当前只运行 [ClickBench](benchmarks/clickbench/README.md#github-actions-手动运行) 性能基准。PR 和发版流程会构建安装包并验证数据正确性。基准可在本机或 GitHub 托管运行器上手动执行，无需业务服务器。
 
-**1.8.2 本地实测** · PostgreSQL 18.7，Linux arm64，固定 ClickBench 单日样本 10 万行、105 列。关闭并行和解码缓存，每条查询预热一次后交错计时九轮。
+**1.8.3 本地实测** · PostgreSQL 18.7，Linux arm64，固定 ClickBench 单日样本 10 万行、105 列。关闭并行和解码缓存，每条查询预热一次后交错计时九轮。
 
-| 按需模式同轮对照 | 43 条中位耗时之和 | Q3 求和、计数与平均值 | Q4 平均值 |
+| 同轮版本对照 | 1.8.2 | 1.8.3 | 合计耗时降低 |
 | --- | ---: | ---: | ---: |
-| 原生 PostgreSQL | 1367.089 ms | 17.809 ms | 13.197 ms |
-| 1.8.1 按需计算 | 1016.486 ms | 48.745 ms | 41.034 ms |
-| 1.8.2 按需计算 | 932.526 ms | 1.870 ms | 2.763 ms |
+| 默认预计算，43 条中位数之和 | 921.445 ms | 856.746 ms | **7.02%** |
+| 按需计算，43 条中位数之和 | 977.001 ms | 875.223 ms | **10.42%** |
 
-按需模式合计降低 **8.26%**，Q3 和 Q4 合计降低 **94.84%**。两条查询各交付 22 行块汇总，原先各交付 10 万行明细。独立的默认预计算对照中，43 条合计从 918.878 ms 变为 917.601 ms，基本持平。默认预计算相对原生表节省 **91.44%** 空间，按需模式节省 **91.52%**。
+两行来自独立对照。Q30 在两轮中均降至 1.7 ms 以内。按需 Q39、Q41 在固定样本均无匹配行，合计从 40.348 降至 3.099 ms。另一次四组对照中，默认与按需分别为 870.548 和 878.684 ms，均未达到 850 ms 的建议目标。相对原生表分别节省 **91.44%** 和 **91.52%** 空间。
 
-[1.8.2 逐条耗时、聚合计数与内存](docs/1.8.2/benchmarks/README.md) · [1.8.1 逐条耗时、读取计数与统计策略](docs/1.8.1/benchmarks/README.md) · [1.8.0 逐条耗时、解码计数与统计策略](docs/1.8.0/benchmarks/README.md) · [1.7.0 查询、归档与内存实测](docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](docs/1.6.1/benchmarks/README.md) · [历史业务测试](docs/1.6.1/history/business.md) · [历史服务器报告](docs/1.6.1/history/README.md)
+[1.8.3 逐条耗时、同列求和与整数过滤](docs/1.8.3/benchmarks/README.md) · [1.8.2 逐条耗时、聚合计数与内存](docs/1.8.2/benchmarks/README.md) · [1.8.1 逐条耗时、读取计数与统计策略](docs/1.8.1/benchmarks/README.md) · [1.8.0 逐条耗时、解码计数与统计策略](docs/1.8.0/benchmarks/README.md) · [1.7.0 查询、归档与内存实测](docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](docs/1.6.1/benchmarks/README.md) · [历史业务测试](docs/1.6.1/history/business.md) · [历史服务器报告](docs/1.6.1/history/README.md)
 
 ## 使用限制
 
@@ -79,6 +78,7 @@ ROLLBACK;
 
 ## 历史文档
 
+- [1.8.2 文档](docs/1.8.2/README.md)
 - [1.8.1 文档](docs/1.8.1/README.md)
 - [1.8.0 文档](docs/1.8.0/README.md)
 - [1.7.0 文档](docs/1.7.0/README.md)

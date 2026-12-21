@@ -127,6 +127,7 @@ typedef struct
     int att;
     int strategy;
     int64 bound;
+    int64 *members;
     text *pattern;
     bool isnull;
 } RowFilter;
@@ -187,6 +188,7 @@ parse_filters(ArrayType *program, ArrayType *bounds, TupleDesc desc,
     Datum *patterns = NULL;
     bool *missing = NULL;
     int ntext = 0;
+    int nf = 0;
     int len;
 
     if (bounds)
@@ -200,31 +202,49 @@ parse_filters(ArrayType *program, ArrayType *bounds, TupleDesc desc,
     if (!program)
         return 0;
     if (!mask || ARR_NDIM(program) != 1 || ARR_ELEMTYPE(program) != INT8OID ||
-        ARR_DIMS(program)[0] > SC_MAX_FILTERS * 3 || ARR_DIMS(program)[0] % 3)
+        ARR_DIMS(program)[0] > SC_MAX_FILTERS * (3 + SC_MAX_IN))
         sc_corrupt();
     deconstruct_array(program, INT8OID, 8, FLOAT8PASSBYVAL, TYPALIGN_DOUBLE,
                       &values, &nulls, &len);
-    for (int i = 0; i < len; i += 3)
+    for (int i = 0; i < len;)
     {
-        RowFilter *filter = &filters[i/3];
+        RowFilter *filter;
         int64 att, strategy;
+        Oid type;
 
-        if (nulls[i] || nulls[i+1])
+        if (len - i < 3 || nf >= SC_MAX_FILTERS || nulls[i] || nulls[i+1])
             sc_corrupt();
+        filter = &filters[nf++];
         att = DatumGetInt64(values[i]);
         strategy = DatumGetInt64(values[i+1]);
         if (att < 1 || att > desc->natts || !VARDATA_ANY(mask)[att-1] ||
-            strategy < BTLessStrategyNumber || strategy > SC_TEXT_NOT_LIKE ||
-            (strategy <= BTGreaterStrategyNumber &&
-             !sc_ordered_type(TupleDescAttr(desc, att-1)->atttypid) &&
-             !(strategy == BTEqualStrategyNumber &&
-               sc_text_type(TupleDescAttr(desc, att-1)->atttypid))))
+            strategy < BTLessStrategyNumber || strategy > SC_INT_IN)
+            sc_corrupt();
+        type = TupleDescAttr(desc, att-1)->atttypid;
+        if ((strategy <= BTGreaterStrategyNumber && !sc_ordered_type(type) &&
+             !(strategy == BTEqualStrategyNumber && sc_text_type(type))) ||
+            (strategy >= SC_INT_NE && !sc_integer_type(type)))
             sc_corrupt();
         filter->att = att-1;
         filter->strategy = strategy;
         filter->isnull = nulls[i+2];
         filter->bound = filter->isnull ? 0 : DatumGetInt64(values[i+2]);
-        if (strategy >= SC_TEXT_NE)
+        i += 3;
+        if (strategy == SC_INT_IN)
+        {
+            int64 n = filter->bound;
+            int count = 0;
+
+            if (filter->isnull || n < 0 || n > SC_MAX_IN || n > len - i)
+                sc_corrupt();
+            filter->members = palloc(sizeof(int64) * n);
+            /* Only TRUE passes WHERE. NULL members cannot add a match. */
+            for (int j = 0; j < n; ++j, ++i)
+                if (!nulls[i])
+                    filter->members[count++] = DatumGetInt64(values[i]);
+            filter->bound = count;
+        }
+        else if (strategy >= SC_TEXT_NE && strategy <= SC_TEXT_NOT_LIKE)
         {
             int64 index = filter->bound;
 
@@ -236,7 +256,7 @@ parse_filters(ArrayType *program, ArrayType *bounds, TupleDesc desc,
                 filter->pattern = DatumGetTextPP(patterns[index]);
         }
     }
-    return len/3;
+    return nf;
 }
 
 /* A bounded conjunction of safe predicates is the only input here.
@@ -334,7 +354,7 @@ select_rows(Vector *v, const RowFilter *f, int *rows, int count)
 {
     int kept = 0;
 
-    if (f->strategy >= SC_TEXT_NE)
+    if (f->strategy >= SC_TEXT_NE && f->strategy <= SC_TEXT_NOT_LIKE)
         return select_text(v, f, rows, count);
     for (int i = 0; i < count; ++i)
     {
@@ -356,6 +376,16 @@ select_rows(Vector *v, const RowFilter *f, int *rows, int count)
                 case BTEqualStrategyNumber: match = x == f->bound; break;
                 case BTGreaterEqualStrategyNumber: match = x >= f->bound; break;
                 case BTGreaterStrategyNumber: match = x > f->bound; break;
+                case SC_INT_NE: match = x != f->bound; break;
+                case SC_INT_IN:
+                    match = false;
+                    for (int j = 0; j < f->bound; ++j)
+                        if (f->members[j] == x)
+                        {
+                            match = true;
+                            break;
+                        }
+                    break;
                 default: sc_corrupt();
             }
         }

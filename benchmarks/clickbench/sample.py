@@ -68,6 +68,7 @@ PSQL = ["psql", "-Xwqt", "--csv", "-v", "ON_ERROR_STOP=1", "-d"]
 STATS = "sensor_compress.enable_archive_stats"
 WIDTHS = (1, 3, 10, 105)
 SCAN_QUERIES = (5, 6, 11, 13, 17, 18, 19, 21, 22, 23, 24, 25, 31, 34, 35)
+INTEGER_FILTER_QUERIES = (2, 8, 39, 41)
 
 
 def psql(db, sql):
@@ -407,7 +408,7 @@ def json_field(conn, sql):
 
 
 def profile_aggregates(report, sessions, lines, timing):
-    """Keep Q1/Q7 header checks. Capture Q3/Q4 counters and plan from one execution."""
+    """Capture counters and the corresponding plan outside the timed rounds."""
     reset = "SELECT sensor_compress.archive_metrics(true);"
     for mode in ("on", "previous", "demand"):
         if mode not in sessions:
@@ -415,13 +416,13 @@ def profile_aggregates(report, sessions, lines, timing):
         conn = sessions[mode]
         if timing:
             conn.execute("SET sensor_compress.enable_archive_timing=on;")
-        for number in (1, 3, 4, 7):
+        for number in ((1, 3, 4, 7, 30) if timing else (1, 3, 4, 7)):
             q = report["queries"][number - 1]
             sql = lines[number - 1].replace(" FROM hits", " FROM hits_all")
             conn.execute(reset)
             if hashlib.sha256(conn.execute(sql)).hexdigest() != q["result_sha256"]["plain"]:
                 raise ValueError(f"Q{number} {mode} aggregate changed on replay")
-            if timing and number in (3, 4):
+            if timing and number in (3, 4, 30):
                 conn.execute(reset)
                 plan = json_field(conn, "EXPLAIN (ANALYZE, BUFFERS, TIMING ON, FORMAT JSON) " + sql)
                 q.setdefault("aggregate_plans", {})[mode] = plan[0]
@@ -435,7 +436,7 @@ def profile_scans(report, sessions, lines):
             continue
         conn = sessions[mode]
         conn.execute("SET sensor_compress.enable_archive_timing=on;")
-        for number in SCAN_QUERIES:
+        for number in SCAN_QUERIES + INTEGER_FILTER_QUERIES:
             query = report["queries"][number - 1]
             sql = lines[number - 1].replace(" FROM hits", " FROM hits_all")
             conn.execute("SELECT sensor_compress.archive_metrics(true);")

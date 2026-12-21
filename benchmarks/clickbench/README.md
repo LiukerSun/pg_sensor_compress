@@ -1,6 +1,6 @@
 # ClickBench 复现手册
 
-[1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
+[1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
 ## GitHub Actions 手动运行
 
@@ -27,16 +27,16 @@ cd "$work"
 sample="$src/benchmarks/clickbench/sample.py"
 python3 "$sample" --prepare
 python3 "$sample" --suite clickbench --rounds 9 --serial --include-on-demand --profile-scans \
-    --candidate-version 1.8.2 --output sample.json
+    --candidate-version 1.8.3 --output sample.json
 ```
 
 脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。
 
 `--include-on-demand` 要求两份归档的块范围、行数和压缩内容摘要相同。计时后复查 Q1、Q3、Q4、Q7 的列读取。四组共 1,548 次计时和 172 次首次访问。复算报告会检查每组结果、统计字节和解码计数。验证旧版时去掉 `--include-on-demand` 和 `--profile-scans` 并传入对应版本。
 
-`--profile-scans` 在所有正式计时结束后，回放 ClickBench Q5、Q6、Q11、Q13、Q17～Q19、Q21～Q25、Q31、Q34、Q35 各一次。计时阶段关闭解码缓存和内部计时，回放阶段开启内部计时并复核结果摘要。默认组和按需组的列计数及分阶段耗时保存在各查询的 `scan_metrics` 中。用 `--compare` 比较 1.8.1 与 1.8.2 时还会检查两版压缩块的摘要并记录旧版计数。1.8.1 新增的 `columns.*.in_place` 统计复用解压缓冲区的文本值数。
+`--profile-scans` 在所有正式计时结束后，回放 ClickBench Q2、Q5、Q6、Q8、Q11、Q13、Q17～Q19、Q21～Q25、Q31、Q34、Q35、Q39、Q41 各一次。计时阶段关闭解码缓存和内部计时，回放阶段开启内部计时并复核结果摘要。默认组和按需组的列计数及分阶段耗时保存在各查询的 `scan_metrics` 中。用 `--compare` 比较 1.8.2 与 1.8.3 时还会检查两版压缩块的摘要并记录旧版计数。1.8.1 新增的 `columns.*.in_place` 统计复用解压缓冲区的文本值数。
 
-在版本对照和四组对照中，`--profile-scans` 还会复核 Q1、Q3、Q4、Q7，并对 Q3、Q4 单独执行 `EXPLAIN (ANALYZE, BUFFERS, TIMING ON, FORMAT JSON)`。该次执行的读取计数和节点计划分别保存在 `aggregate_metrics` 和 `aggregate_plans`。1.8.2 的 `summarized_rows` 记录在读取器内汇总的输入行数，`timing_ns.aggregate` 记录块内整数汇总用时。节点时间包含子节点，不与读取阶段重复相加。
+在版本对照和四组对照中，`--profile-scans` 还会复核 Q1、Q3、Q4、Q7、Q30，并对 Q3、Q4、Q30 单独执行 `EXPLAIN (ANALYZE, BUFFERS, TIMING ON, FORMAT JSON)`。该次执行的读取计数和节点计划分别保存在 `aggregate_metrics` 和 `aggregate_plans`。1.8.2 的 `summarized_rows` 记录在读取器内汇总的输入行数，`timing_ns.aggregate` 记录块内整数汇总用时。节点时间包含子节点，不与读取阶段重复相加。
 
 在独占的本地 Linux 实例上追加 `--sample-memory` 可复现 [1.7.0 的内存采样](../../docs/1.7.0/benchmarks/README.md#短时并发内存)。脚本与服务器需共享 PID 命名空间，执行账户需能够读取服务器进程的 `/proc/<pid>/smaps_rollup`。先结束串行计时，再分别用四个连接并发执行 Q3、Q4 各九轮。该选项不在 GitHub 工作流中自动开启。
 
@@ -85,17 +85,17 @@ control.write_text(control.read_text().replace("$libdir/sensor_compress",
                    (directory / "sensor_compress").as_posix()))
 PY
 }
-build_archive_module v1.8.1 "$work/baseline"
-build_archive_module HEAD "$work/candidate"  # 已提交的 1.8.2 版本
+build_archive_module v1.8.2 "$work/baseline"
+build_archive_module HEAD "$work/candidate"  # 已提交的 1.8.3 版本
 python3 "$sample" --compare "$work/baseline" --candidate-dir "$work/candidate" \
-    --baseline-version 1.8.1 --candidate-version 1.8.2 \
+    --baseline-version 1.8.2 --candidate-version 1.8.3 \
     --suite clickbench --rounds 9 --serial --profile-scans --output compare.json
 python3 "$sample" --compare "$work/baseline" --candidate-dir "$work/candidate" \
-    --baseline-version 1.8.1 --candidate-version 1.8.2 --compare-on-demand \
+    --baseline-version 1.8.2 --candidate-version 1.8.3 --compare-on-demand \
     --suite clickbench --rounds 9 --serial --profile-scans --output demand.json
 ```
 
-第一轮保留默认预计算。第二轮的 `--compare-on-demand` 要求 `--compare` 和 `--profile-scans`，两版均按需计算，确认两侧未存储列统计且压缩块摘要相同。两轮都记录各自的原生 PG 基线。四组统计策略对照另用上面的 `--include-on-demand` 命令，复现本地报告时加 `--candidate-dir "$work/candidate" --sample-memory`。每轮都用独立输出文件。
+第一轮保留默认预计算。第二轮的 `--compare-on-demand` 要求 `--compare` 和 `--profile-scans`，两版均按需计算，确认两侧未存储列统计且压缩块摘要相同。两轮都记录各自的原生 PG 基线。四组统计策略对照另用上面的 `--include-on-demand` 命令，复现 1.8.3 本地报告时加 `--candidate-dir "$work/candidate"`。每轮都用独立输出文件。
 
 脚本只在创建扩展的连接设置 `extension_control_path`。记录实际 `extversion` 和 C 函数的 `probin`，并校验独立目录中的模块绝对路径和 SHA-256。可对同一 SQL 版本的不同模块做比较。仅在候选构建使用旧式行数组载荷时加 `--profile-decoder`，单独预热并测量解压字节、还原数组、逐行计数三条累计耗时，结果在 `decoder_ms`。
 

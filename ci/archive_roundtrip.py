@@ -38,6 +38,7 @@ def check(source, restored, directory):
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.0';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.1';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.2';
+        ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
         """)
     digest = "SELECT md5(record_send(t)) FROM events_all AS t ORDER BY 1;"
     expected = sample.psql(source, digest.replace("events_all", "expected"))
@@ -103,6 +104,23 @@ def check(source, restored, directory):
             GRANT SELECT ON events_all TO {role};
             SELECT sensor_compress.archive_metrics(true);
             SET LOCAL ROLE {role};""")
+        shifted = "SELECT sum(device),sum(device+3000000000) FROM events_all;"
+        if (b"_archive_integer_totals" not in reader.execute("EXPLAIN (VERBOSE) " + shifted)
+                or reader.execute(shifted) != writer.execute(shifted)):
+            raise ValueError("View-only shared sum failed after upgrade and restore")
+        # Replacing the addition and aggregate must preserve their EXECUTE checks.
+        for signature in ("int48pl(integer,bigint)", "sum(bigint)"):
+            reader.execute(f"""SAVEPOINT original_acl;
+                RESET ROLE;
+                REVOKE EXECUTE ON FUNCTION pg_catalog.{signature} FROM PUBLIC;
+                SET LOCAL ROLE {role};
+                DO $$ BEGIN
+                    EXECUTE '{shifted}';
+                    RAISE EXCEPTION 'Missing privilege check for {signature}';
+                EXCEPTION WHEN insufficient_privilege THEN NULL;
+                END $$;
+                ROLLBACK TO original_acl;
+                RELEASE original_acl;""")
         for function, query in (
             ("_archive_aggregate_rows", aggregate),
             ("_archive_integer_totals", "SELECT count(*),sum(device),avg(device) FROM events_all;"),
@@ -127,6 +145,17 @@ def check(source, restored, directory):
         if reader.execute("""SELECT has_table_privilege('events_sc_blocks','select'),
             (sensor_compress.archive_metrics()->>'misses')::int>0;""").strip() != b"f,t":
             raise ValueError("Unexpected permissions or shared cache after role change")
+        integers = "SELECT ts FROM events_all WHERE device IN (1,2) AND ts<>3 ORDER BY ts;"
+        matches = writer.execute(integers)
+        if not matches or reader.execute(integers) != matches:
+            raise ValueError("View-only integer filters failed after restore")
+        reader.execute(f"""RESET ROLE;
+            REVOKE EXECUTE ON FUNCTION sensor_compress._archive_key(anyelement) FROM PUBLIC;
+            SET LOCAL ROLE {role};
+            SELECT sensor_compress.archive_metrics(true);""")
+        if (reader.execute(integers) != matches or reader.execute(
+                "SELECT sensor_compress.archive_metrics()->>'filter_blocks';").strip() != b"0"):
+            raise ValueError("Privilege fallback failed for integer filters")
         reader.execute("ROLLBACK;")
 
 
