@@ -62,22 +62,87 @@ checksum(const void *data, Size len)
     return pg_hton32(crc);
 }
 
-bytea *
-sc_compress_body(const char *tag, const char *src, Size len, int level)
+static bytea *
+compress_frame(ZSTD_CCtx *ctx, const char *tag, const char *src, Size len, int level,
+               uint32 crc)
 {
     Size bound = ZSTD_compressBound(len);
     bytea *result = palloc(VARHDRSZ + HEADER_SIZE + bound);
     char *out = VARDATA(result);
-    uint32 crc = checksum(src, len);
     Size size;
 
     memcpy(out, tag, 4);
     memcpy(out + 4, &crc, 4);
-    size = ZSTD_compress(out + HEADER_SIZE, bound, src, len, level);
+    if (ctx)
+        size = ZSTD_compressCCtx(ctx, out + HEADER_SIZE, bound, src, len, level);
+    else
+        size = ZSTD_compress(out + HEADER_SIZE, bound, src, len, level);
     if (ZSTD_isError(size))
         ereport(ERROR, (errmsg("Zstandard compression failed: %s", ZSTD_getErrorName(size))));
     SET_VARSIZE(result, VARHDRSZ + HEADER_SIZE + size);
     return result;
+}
+
+bytea *
+sc_compress_body(const char *tag, const char *src, Size len, int level)
+{
+    return compress_frame(NULL, tag, src, len, level, checksum(src, len));
+}
+
+/* A context lasts one block, never a transaction or backend. Each call to
+ * compressCCtx starts an independent frame with no dictionary or history.
+ * Preserve the original raw lengths for the SCC1 directory. */
+void
+sc_compress_columns(StringInfoData *columns, int width, ColumnCompression policy,
+                    uint64 *trials, uint64 *saved)
+{
+    ZSTD_CCtx *ctx = ZSTD_createCCtx();
+
+    if (!ctx)
+        ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
+                        errmsg("cannot allocate Zstandard compression context")));
+    PG_TRY();
+    {
+        for (int i = 0; i < width; ++i)
+        {
+            const char *data = columns[i].data;
+            int len = columns[i].len;
+            uint32 crc = checksum(data, len);
+            bytea *best;
+
+            CHECK_FOR_INTERRUPTS();
+            best = compress_frame(ctx, "SCV1", data, len, policy == SC_FAST ? 1 : 9, crc);
+            if (policy == SC_COMPACT)
+            {
+                static const int levels[] = {1, 16};
+                Size original = VARSIZE(best);
+
+                for (int j = 0; j < lengthof(levels); ++j)
+                {
+                    bytea *candidate;
+
+                    CHECK_FOR_INTERRUPTS();
+                    candidate = compress_frame(ctx, "SCV1", data, len, levels[j], crc);
+                    ++*trials;
+                    if (VARSIZE(candidate) < VARSIZE(best))
+                    {
+                        pfree(best);
+                        best = candidate;
+                    }
+                    else
+                        pfree(candidate);
+                }
+                *saved += original - VARSIZE(best);
+            }
+            pfree(columns[i].data);
+            columns[i].data = (char *) best;
+        }
+    }
+    PG_FINALLY();
+    {
+        ZSTD_freeCCtx(ctx);
+    }
+    PG_END_TRY();
 }
 
 bytea *

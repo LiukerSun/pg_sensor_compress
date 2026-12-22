@@ -67,7 +67,7 @@ def prepare():
 PSQL = ["psql", "-Xwqt", "--csv", "-v", "ON_ERROR_STOP=1", "-d"]
 STATS = "sensor_compress.enable_archive_stats"
 WIDTHS = (1, 3, 10, 105)
-SCAN_QUERIES = (5, 6, 11, 13, 17, 18, 19, 21, 22, 23, 24, 25, 31, 34, 35)
+SCAN_QUERIES = (5, 6, 11, 13, 17, 18, 19, 21, 22, 23, 24, 25, 31, 33, 34, 35)
 INTEGER_FILTER_QUERIES = (2, 8, 39, 41)
 TEXT_EXPRESSION_QUERIES = (28, 29)
 
@@ -432,10 +432,21 @@ def profile_aggregates(report, sessions, lines, timing):
 
 def profile_scans(report, sessions, lines):
     """Replay the same pinned statements after timing, without changing the measured GUCs."""
+    # The pinned Q29 HAVING rejects every group. Check the keys and all
+    # aggregates without HAVING as well, outside the timed workload.
+    grouped = lines[28].split(" HAVING ", 1)[0] + " ORDER BY 1;"
+    native = sessions["plain"].execute(grouped)
+    keys = report["queries"][28]
+    keys["group_rows"] = sum(1 for _ in csv.reader(io.StringIO(native.decode())))
+    keys["group_sha256"] = {"plain": hashlib.sha256(native).hexdigest()}
     for mode in ("on", "previous", "demand"):
         if mode not in sessions:
             continue
         conn = sessions[mode]
+        result = conn.execute(grouped.replace(" FROM hits", " FROM hits_all"))
+        if result != native:
+            raise ValueError(f"Q29 {mode} grouped result mismatch")
+        keys["group_sha256"][mode] = hashlib.sha256(result).hexdigest()
         conn.execute("SET sensor_compress.enable_archive_timing=on;")
         for number in SCAN_QUERIES + INTEGER_FILTER_QUERIES + TEXT_EXPRESSION_QUERIES:
             query = report["queries"][number - 1]
@@ -446,7 +457,7 @@ def profile_scans(report, sessions, lines):
                 raise ValueError(f"Q{number} {mode} result changed during scan replay")
             query.setdefault("scan_metrics", {})[mode] = json_field(
                 conn, "SELECT sensor_compress.archive_metrics(true);")
-            if number == 19:
+            if number in (19, 33):
                 query.setdefault("group_plans", {})[mode] = json_field(
                     conn, "EXPLAIN (ANALYZE, VERBOSE, BUFFERS, SERIALIZE TEXT, FORMAT JSON) " + sql)[0]
             if number in TEXT_EXPRESSION_QUERIES:

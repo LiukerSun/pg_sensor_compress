@@ -42,6 +42,7 @@ def check(source, restored, directory):
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.4';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.5';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.6';
+        ALTER EXTENSION sensor_compress UPDATE TO '1.8.7';
         CALL sensor_compress.configure_archive_seconds('events','ts',900,10,'s');
         """)
     digest = "SELECT md5(record_send(t)) FROM events_all AS t ORDER BY 1;"
