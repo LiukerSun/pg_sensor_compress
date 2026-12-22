@@ -446,6 +446,9 @@ def profile_scans(report, sessions, lines):
                 raise ValueError(f"Q{number} {mode} result changed during scan replay")
             query.setdefault("scan_metrics", {})[mode] = json_field(
                 conn, "SELECT sensor_compress.archive_metrics(true);")
+            if number == 19:
+                query.setdefault("group_plans", {})[mode] = json_field(
+                    conn, "EXPLAIN (ANALYZE, VERBOSE, BUFFERS, SERIALIZE TEXT, FORMAT JSON) " + sql)[0]
             if number in TEXT_EXPRESSION_QUERIES:
                 query.setdefault("text_plans", {})[mode] = json_field(
                     conn, "EXPLAIN (ANALYZE, VERBOSE, BUFFERS, SERIALIZE TEXT, FORMAT JSON) " + sql)[0]

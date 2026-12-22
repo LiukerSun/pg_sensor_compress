@@ -20,6 +20,9 @@ from process_memory import Monitor, snapshot, simultaneous_peak
 
 CACHE_QUERIES = (5, 6, 21, 34)
 CACHE_MB = {"plain": 0, "v15_off": 0, "v15_on": 64, "off": 0, "tiny": 1, "on": 64}
+ADMISSION = "sensor_compress.enable_archive_cache_admission"
+ADMISSION_COUNTERS = ("admission_skips", "admission_probes", "admission_reuses",
+                      "cache_admissions", "cache_copy_bytes", "skipped_copy_bytes")
 
 
 def statement(lines, number, native=False):
@@ -148,10 +151,15 @@ def executor_probe(c, lines):
     return dict(queries=queries, pairs=pairs)
 
 
-def memory_trials(db, info, observer, lines, reference, count, waves):
+def memory_trials(db, info, observer, lines, reference, count, waves, admission=None):
     budgets = [32, 0, 1, 8]
     with ExitStack() as stack:
         readers = [client(stack, db, info, budgets[i % 4]) for i in range(count)]
+        if admission is not None:
+            for c in readers:
+                c.execute(f"SET {ADMISSION}={admission};")
+                if scalar(c, f"SHOW {ADMISSION};") != admission:
+                    raise ValueError("Incorrect admission setting")
         pids = [c.pid for c in readers]
         if len(set(pids)) != count:
             raise ValueError("Expected independent sessions")
@@ -168,14 +176,16 @@ def memory_trials(db, info, observer, lines, reference, count, waves):
                     start = time.monotonic()
                     ms, data = c.measure(statement(lines, n))
                     end = time.monotonic()
-                    if signature(data) != reference[n]["plain"]["first"]["sha256"]:
+                    digest = signature(data)
+                    if digest != reference[n]:
                         raise ValueError("Concurrent result mismatch")
                     m = metrics(c)
                     check_metrics(m, result["budgets_mib"][i] * 1024)
                     contexts = retained(c)
                     if m["cache_bytes"] != contexts:
                         raise ValueError("Retained context accounting mismatch")
-                    return dict(query=n, pid=c.pid, ms=ms, start=start, end=end,
+                    extra = {} if admission is None else {k: m[k] for k in ADMISSION_COUNTERS}
+                    return dict(query=n, pid=c.pid, ms=ms, start=start, end=end, sha256=digest, **extra,
                                 context_bytes=contexts, **{k: m[k] for k in (
                                     "cache_bytes", "cache_peak_bytes", "tuple_cache_bytes",
                                     "vector_cache_bytes", "hits", "misses", "evictions", "bypasses")})
@@ -225,9 +235,55 @@ def cache_and_memory(args, lines):
         data["oversize"] = metrics(observer)
         if not data["oversize"]["oversize_bypasses"] or data["oversize"]["cache_bytes"]:
             raise ValueError("No oversize bypass")
-        data["memory"] = {n: memory_trials(current, info, observer, lines, data["cache"], n, args.waves)
+        reference = {n: v["plain"]["first"]["sha256"] for n, v in data["cache"].items()}
+        data["memory"] = {n: memory_trials(current, info, observer, lines, reference, n, args.waves)
                           for n in (1, 4, 8, 16)}
         return data
+
+
+def admission_trials(args, lines):
+    """Identical budgets and query phases to the published 1.8.4 waves."""
+    with sample.databases(3) as (plain, old, db), ExitStack() as stack:
+        sample.load(plain, False)
+        previous = sample.load(old, True, args.v184, "1.8.4")
+        info = sample.load(db, True, args.candidate_dir, "1.8.5")
+        digest = sample.fingerprint(plain, "hits")
+        if any(sample.fingerprint(d, "hits_all") != digest for d in (db, old)):
+            raise ValueError("Admission fixture mismatch")
+        info["block_digest"] = sample.block_digest(db)
+        previous["block_digest"] = sample.block_digest(old)
+        if info["block_digest"] != previous["block_digest"]:
+            raise ValueError("Different archive layouts")
+        native = client(stack, plain)
+        observer = client(stack, db, info)
+        ref = {n: signature(native.execute(statement(lines, n, True))) for n in CACHE_QUERIES}
+        report = dict(archive=info, previous=previous, environment=describe(observer, info),
+                      row_digest=digest, query_sha256=ref, rotation={}, hot={})
+        modes = {"previous": (old, previous, None), "off": (db, info, "off"), "on": (db, info, "on")}
+        for i, count in enumerate((1, 4, 8, 16)):
+            result = {}
+            for mode in sample.rotated(modes, i):
+                target, module, policy = modes[mode]
+                result[mode] = memory_trials(target, module, observer, lines, ref, count, args.waves, policy)
+            report["rotation"][count] = result
+
+        # A 1 MiB budget can hold all of Q5. Check how quickly its working
+        # set recovers after a scan of the much wider string columns.
+        for mode, (target, module, policy) in modes.items():
+            c = client(stack, target, module, 1)
+            if policy is not None:
+                c.execute(f"SET {ADMISSION}={policy};")
+            metrics(c)
+            trial = []
+            for n in (5, 5, 6, 21, 34, 5, 5, 5, 5):
+                ms, answer = c.measure(statement(lines, n))
+                m = metrics(c)
+                check_metrics(m, 1024)
+                if signature(answer) != ref[n]:
+                    raise ValueError("Hot scan mismatch")
+                trial.append(dict(query=n, pid=c.pid, sha256=signature(answer), ms=ms, metrics=m))
+            report["hot"][mode] = trial
+        return report
 
 
 def recovery_trials(args, lines):
@@ -365,7 +421,8 @@ def parallel_trials(args, lines):
     with sample.databases(1) as (db,), ExitStack() as stack:
         sample.load(db, False)
         digest = sample.fingerprint(db, "hits")
-        info = sample.install(db, args.candidate_dir, "1.8.4")
+        mixed = args.suite == "mixed"
+        info = sample.install(db, args.candidate_dir, "1.8.5" if mixed else "1.8.4")
         owner = client(stack, db, info)
         reference = {q: signature(owner.execute(statement(lines, q, True)))
                      for q in (1, 6, 20, 21, 23, 24, 28, 29)}
@@ -388,14 +445,20 @@ def parallel_trials(args, lines):
         expected = owner.execute(statement(lines, 21, True).replace("FROM hits",
                                  "FROM (SELECT (item).* FROM feed WHERE n<=96000) hits"))
         data = dict(row_digest=digest, module=info, ingest={}, scans={}, environment=describe(owner, info))
-        for mode in ("idle", "serial", "parallel"):
-            owner.execute("TRUNCATE hits;")
-            with ExitStack() as group:
-                trial = ingest(group, db, info, lines, owner, mode, expected)
-            if trial["sha256"] != digest:
-                raise ValueError("Ingest digest mismatch")
-            data["ingest"][mode] = trial
-            print("ingest", mode, trial["concurrent_commits"], trial["write_latency"], flush=True)
+        modes = ("idle", "serial", "parallel")
+        for turn in range(3 if mixed else 1):
+            trials = data["ingest"].setdefault(turn, {}) if mixed else data["ingest"]
+            for mode in sample.rotated(modes, turn):
+                owner.execute("TRUNCATE hits;")
+                with ExitStack() as group:
+                    trial = ingest(group, db, info, lines, owner, mode, expected)
+                if trial["sha256"] != digest:
+                    raise ValueError("Ingest digest mismatch")
+                trials[mode] = trial
+                print("ingest", turn, mode, trial["concurrent_commits"], trial["write_latency"], flush=True)
+        if mixed:
+            data["blocks"] = 96000 // batch
+            return data
 
         owner.execute(f"""DO $$ BEGIN FOR i IN 1..{4000 // batch} LOOP
             IF sensor_compress.compress_expired('hits',{batch}) <> {batch} THEN
@@ -465,15 +528,19 @@ def parallel_trials(args, lines):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    suites = {"cache-memory": cache_and_memory, "recovery": recovery_trials, "parallel": parallel_trials}
+    suites = {"cache-memory": cache_and_memory, "recovery": recovery_trials, "parallel": parallel_trials,
+              "admission": admission_trials, "mixed": parallel_trials}
     p.add_argument("--suite", choices=suites, required=True)
     p.add_argument("--candidate-dir", type=Path, required=True)
     p.add_argument("--v15", type=Path)
+    p.add_argument("--v184", type=Path)
     p.add_argument("--waves", type=int, default=12)
     p.add_argument("--cycles", type=int, default=24)
     p.add_argument("--block-rows", type=int, choices=(100, 400), default=400)
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
+    if args.suite == "admission" and not args.v184:
+        p.error("Provide --v184 for the admission baseline")
     if min(args.waves, args.cycles) < 12 or (args.suite == "cache-memory" and not args.v15):
         p.error("Use at least 12 waves/cycles and provide --v15 for cache-memory")
     sample.prepare()

@@ -19,7 +19,7 @@ def archived():
 
 class ClickBenchReportTest(unittest.TestCase):
     def test_published_tables(self):
-        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4"):
+        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5"):
             with self.subTest(version=version):
                 folder = ROOT / "docs" / version / "benchmarks"
                 raw = (folder / "click.json.gz").read_bytes()
@@ -55,6 +55,22 @@ class ClickBenchReportTest(unittest.TestCase):
             if row.startswith("| Q") or row.startswith("| **Sum"):
                 self.assertIn(row.replace("Sum of medians", "合计"), report)
         return raw, versions
+
+    def test_dense_decoding(self):
+        raw, default = self.check_version_comparison("1.8.4", "1.8.5")
+        _, demand = self.check_version_comparison("1.8.4", "1.8.5", on_demand=True)
+        self.assertEqual(default["previous"]["module_sha256"], demand["previous"]["module_sha256"])
+        for corrupt in [
+            lambda q: q["scan_metrics"]["on"]["columns"]["5"].update(dense=0),
+            lambda q: q["scan_metrics"]["on"]["columns"]["40"].update(dense=1),
+            lambda q: q["scan_metrics"]["on"].update(cache_copy_bytes=100),
+            lambda q: q["group_plans"].pop("previous"),
+            lambda q: q["group_plans"]["on"]["Plan"].update(Plans=[]),
+        ]:
+            d = json.loads(raw)
+            corrupt(d["queries"][18])
+            with self.subTest(corrupt=corrupt), self.assertRaises(ValueError):
+                render(d, "f" * 40)
 
     def test_text_reuse(self):
         default_raw, default = self.check_version_comparison("1.8.3", "1.8.4")

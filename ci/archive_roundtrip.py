@@ -40,6 +40,7 @@ def check(source, restored, directory):
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.2';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.4';
+        ALTER EXTENSION sensor_compress UPDATE TO '1.8.5';
         """)
     digest = "SELECT md5(record_send(t)) FROM events_all AS t ORDER BY 1;"
     expected = sample.psql(source, digest.replace("events_all", "expected"))
