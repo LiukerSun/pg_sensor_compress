@@ -73,6 +73,9 @@ typedef struct
 
 pg_noreturn void sc_corrupt(void);
 void sc_init_columns(void);
+typedef enum { SC_BALANCED, SC_FAST, SC_COMPACT } ColumnCompression;
+void sc_compress_columns(StringInfoData *columns, int width, ColumnCompression policy,
+                         uint64 *trials, uint64 *saved);
 bytea *sc_pack_arrays(const int64 *times, const double *values, int n, bool legacy, bool seek);
 void sc_scan_block(Datum arg, ScanStats *scan);
 bytea *sc_compress_body(const char *tag, const char *src, Size len, int level);

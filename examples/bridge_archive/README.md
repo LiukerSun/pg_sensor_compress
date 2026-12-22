@@ -1,6 +1,6 @@
 # 桥梁监测的波形归档和到期清理
 
-这是 [#34](https://github.com/LiukerSun/pg_sensor_compress/issues/34) 的独立应用示例，适用 PostgreSQL 18 和 sensor_compress 1.8.6。低频业务表可直接使用[普通表秒级归档](../../docs/1.8.6/README.md#普通表的热窗口)。本例用于高频波形。扩展升级不会创建这里的对象、启动任务或删除数据。
+这是 [#34](https://github.com/LiukerSun/pg_sensor_compress/issues/34) 的独立应用示例，适用 PostgreSQL 18 和 sensor_compress 1.8.6、1.8.7。低频业务表可直接使用[普通表秒级归档](../../docs/1.8.6/README.md#普通表的热窗口)。本例用于高频波形。扩展升级不会创建这里的对象、启动任务或删除数据。
 
 ## 安装和权限
 
@@ -117,4 +117,4 @@ ROLLBACK;
 
 `UPDATE` 和 `DELETE` 会产生旧行版本。普通 VACUUM 允许复用空间，文件未必立即缩小。可用[观察脚本](observe.sql)检查索引、关系大小、死元组估计和 WAL 位置。数据库关系大小和文件系统可用空间需分别记录。
 
-[原型记录](https://github.com/LiukerSun/pg_sensor_compress/issues/35)使用另一种两表设计，本版本未复用原型的性能数字。[多连接功能测试](../../ci/lifecycle.py)覆盖暂停、补传、追赶、超时、断线、权限和备份恢复。性能测试只运行 [ClickBench](../../docs/1.8.6/benchmarks/README.md)。
+[原型记录](https://github.com/LiukerSun/pg_sensor_compress/issues/35)使用另一种两表设计，本版本未复用原型的性能数字。[多连接功能测试](../../ci/lifecycle.py)覆盖暂停、补传、追赶、超时、断线、权限和备份恢复。[1.8.7 独立实测](../../docs/1.8.7/benchmarks/lifecycle.md)列出逐点、直接压缩和暂存的写入与回放成本，以及暂停补传、追平时间和三轮滚动清理的磁盘数据。

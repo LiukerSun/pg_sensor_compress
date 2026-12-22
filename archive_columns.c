@@ -64,6 +64,7 @@ typedef struct
 
 typedef struct
 {
+    uint64 trials, saved, fast_rows, dense_text;
     uint64 blocks, headers, legacy, full, placeholders, external;
     uint64 filtered, scanned, selected, empty, skipped, filter_columns, filter_ns;
     uint64 projected, emitted, output_columns, summarized, aggregate_ns;
@@ -75,6 +76,7 @@ typedef struct
     uint64 admissions, admission_skips, admission_probes, admission_reuses;
     uint64 copy_bytes, skipped_copy_bytes;
     uint64 text_calls, text_hits, text_bypass, text_ns, text_allocated;
+    uint64 prefix_keys, prefix_hits;
     Size cache_peak;
     ColumnStats col[MaxTupleAttributeNumber];
 } Metrics;
@@ -85,6 +87,14 @@ static bool adaptive_admission;
 static bool cache_tuples;
 static uint64 next_identity = 1;
 static bool enable_writes;
+static bool fast_output;
+static int compression;
+static const struct config_enum_entry compression_options[] = {
+    {"balanced", SC_BALANCED, false},
+    {"fast", SC_FAST, false},
+    {"compact", SC_COMPACT, false},
+    {NULL, 0, false}
+};
 static bool enable_timing;
 static int cache_kb;
 static Size used_bytes;
@@ -143,7 +153,7 @@ typedef struct
     Oid role, rowtype, type;
     int att, out, typmod, nrows, rawlen;
     bytea *packed;
-    bool compact, hit;
+    bool compact, hit, complete;
     uint64 identity;
     uint64 *keys;
     HeapTuple *tuples;
@@ -165,29 +175,161 @@ typedef struct
 /* A separate, bounded memo per expression state. No global Datum pointers:
  * fn_mcxt owns the slots, including on ERROR or cancellation. The input
  * bytes, not a hash or collation key, establish equality. */
-#define TEXT_SLOTS 128
+#define TEXT_SETS 116
+#define TEXT_WAYS 8
 #define TEXT_SLOT_BYTES 1024
 typedef struct
 {
-    char *data;
-    int len;
-    int result;
+    uint32 hash;
+    uint16 len, result, offset;
 } TextSlot;
+
+typedef struct
+{
+    char *data;
+    int used, count;
+    TextSlot slots[TEXT_WAYS];  /* metadata only, most recently used first */
+} TextSet;
 
 typedef struct
 {
     Oid role;
     bool bypass;
     int probes, hits;
-    TextSlot slots[TEXT_SLOTS];
+    int separators;
+    char delimiter;
+    TextSet sets[TEXT_SETS];
 } TextMemo;
+
+StaticAssertDecl(sizeof(TextMemo) + TEXT_SETS * TEXT_SLOT_BYTES <= 132 * 1024,
+                 "text expression memory budget exceeded");
+
+/* In an anchored expression ending in D.*$, all captures are fixed by
+ * the prefix through the kth delimiter D if every occurrence of D before
+ * the suffix is mandatory and no other atom can consume it. Recognize only
+ * this small subset of the three-argument PostgreSQL ARE syntax. No flags,
+ * alternatives, backrefs in the pattern, lookaround or whole-match output.
+ * Matching and replacement on a miss always use the full PostgreSQL call. */
+static void
+prefix_rule(TextMemo *memo, text *pattern, text *replacement)
+{
+    const char *p = VARDATA_ANY(pattern);
+    const char *r = VARDATA_ANY(replacement);
+    int n = VARSIZE_ANY_EXHDR(pattern);
+    int depth = 0;
+    int separators = 0;
+    char delim;
+
+    if (GetDatabaseEncoding() != PG_UTF8 || n < 5 || p[0] != '^' ||
+        memcmp(p + n - 3, ".*$", 3) != 0)
+        return;
+    delim = p[n-4];
+    if (!strchr("/:,;=@#% ", delim))
+        return;
+    for (int i = 0; i < VARSIZE_ANY_EXHDR(replacement); ++i)
+        if (r[i] == '\\' && (++i == VARSIZE_ANY_EXHDR(replacement) ||
+                             r[i] < '1' || r[i] > '9'))
+            return;
+    for (int i = 1; i < n - 3; ++i)
+    {
+        char ch = p[i];
+
+        if (ch == delim)
+        {
+            if (depth || p[i+1] == '?')
+                return;
+            ++separators;
+        }
+        else if (ch == '(')
+        {
+            ++depth;
+            if (p[i+1] == '?')
+            {
+                if (p[i+2] != ':')
+                    return;
+                i += 2;
+            }
+        }
+        else if (ch == ')')
+        {
+            if (--depth < 0)
+                return;
+        }
+        else if (ch == '[')
+        {
+            if (i + 3 >= n - 3 || p[i+1] != '^' || p[i+2] != delim || p[i+3] != ']')
+                return;
+            i += 3;
+            if (p[i+1] == '+' || p[i+1] == '*')
+                ++i;
+        }
+        else if (ch == '\\' && p[i+1] == '.')
+            ++i;
+        else if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                   (ch >= '0' && ch <= '9') || strchr("_-/:,;=@#% ?", ch)))
+            return;
+    }
+    if (depth == 0)
+    {
+        memo->delimiter = delim;
+        memo->separators = separators;
+    }
+}
+
+static inline int
+prefix_length(const TextMemo *memo, const char *data, int len)
+{
+    const char *p = data;
+
+    for (int i = 0; i < memo->separators; ++i)
+    {
+        p = memchr(p, memo->delimiter, data + len - p);
+        if (!p)
+            return 0;
+        ++p;
+    }
+    return p - data;
+}
+
+/* Keep payloads stationary on hits. Evict the least recently used records
+ * only on insertion. Offsets are relative to a single lazily allocated set. */
+static void
+remember_text(TextSet *set, uint32 hash, text *input, int len, text *out, int bytes)
+{
+    TextSlot *slot;
+
+    while (set->count == TEXT_WAYS || set->used + len + bytes > TEXT_SLOT_BYTES)
+    {
+        TextSlot *last = &set->slots[--set->count];
+        int size = last->len + last->result;
+
+        set->used -= size;
+        memmove(set->data + last->offset, set->data + last->offset + size,
+                set->used - last->offset);
+        for (int i = 0; i < set->count; ++i)
+            if (set->slots[i].offset > last->offset)
+                set->slots[i].offset -= size;
+    }
+    memmove(set->slots + 1, set->slots, set->count * sizeof(TextSlot));
+    ++set->count;
+    slot = &set->slots[0];
+    slot->hash = hash;
+    slot->offset = set->used;
+    slot->len = len;
+    slot->result = bytes;
+    memcpy(set->data + set->used, VARDATA_ANY(input), len);
+    memcpy(set->data + set->used + len, VARDATA_ANY(out), bytes);
+    set->used += len + bytes;
+}
 
 Datum
 sc_archive_regexp_replace(PG_FUNCTION_ARGS)
 {
     FmgrInfo *fl = fcinfo->flinfo;
     TextMemo *memo = fl->fn_extra;
-    TextSlot *slot = NULL;
+    TextSet *set = NULL;
+    uint32 hash = 0;
+    bool prefix = false;
     Oid original = F_REGEXP_REPLACE_TEXT_TEXT_TEXT;
     text *input = NULL;
     int len = 0;
@@ -212,6 +354,10 @@ sc_archive_regexp_replace(PG_FUNCTION_ARGS)
         if (!fn || !IsA(fn, FuncExpr) || list_length(fn->args) != 3 ||
             !IsA(lsecond(fn->args), Const) || !IsA(lthird(fn->args), Const))
             memo->bypass = true;
+        else if (!memo->bypass &&
+                 toast_raw_datum_size(PG_GETARG_DATUM(1)) <= TEXT_SLOT_BYTES + VARHDRSZ &&
+                 toast_raw_datum_size(PG_GETARG_DATUM(2)) <= TEXT_SLOT_BYTES + VARHDRSZ)
+            prefix_rule(memo, PG_GETARG_TEXT_PP(1), PG_GETARG_TEXT_PP(2));
     }
     ++metrics.text_calls;
     if (!memo->bypass &&
@@ -219,18 +365,41 @@ sc_archive_regexp_replace(PG_FUNCTION_ARGS)
     {
         input = PG_GETARG_TEXT_PP(0);
         len = VARSIZE_ANY_EXHDR(input);
-        slot = &memo->slots[hash_bytes((unsigned char *) VARDATA_ANY(input), len) % TEXT_SLOTS];
+        if (memo->separators)
+        {
+            int end = prefix_length(memo, VARDATA_ANY(input), len);
+
+            if (end)
+            {
+                ++metrics.prefix_keys;
+                prefix = true;
+                len = end;
+            }
+        }
+        hash = hash_bytes((unsigned char *) VARDATA_ANY(input), len);
+        set = &memo->sets[hash % TEXT_SETS];
         /* Stop hashing high-cardinality inputs after a short sample. */
         if (memo->probes < 256 && ++memo->probes == 256 && memo->hits < 16)
             memo->bypass = true;
-        if (slot->data && slot->len == len &&
-            memcmp(slot->data, VARDATA_ANY(input), len) == 0)
+        for (int i = 0; i < set->count; ++i)
         {
+            TextSlot slot = set->slots[i];
+            const char *data = set->data + slot.offset;
+
+            if (slot.hash != hash || slot.len != len ||
+                memcmp(data, VARDATA_ANY(input), len) != 0)
+                continue;
+            if (i)
+            {
+                memmove(set->slots + 1, set->slots, i * sizeof(TextSlot));
+                set->slots[0] = slot;
+            }
             ++metrics.text_hits;
+            metrics.prefix_hits += prefix;
             if (memo->hits < 16)
                 ++memo->hits;
             /* A subsequent collision must not mutate an earlier result. */
-            result = PointerGetDatum(cstring_to_text_with_len(slot->data + len, slot->result));
+            result = PointerGetDatum(cstring_to_text_with_len(data + len, slot.result));
             timer_stop(start, &metrics.text_ns);
             return result;
         }
@@ -238,22 +407,23 @@ sc_archive_regexp_replace(PG_FUNCTION_ARGS)
     result = DirectFunctionCall3Coll(textregexreplace_noopt, PG_GET_COLLATION(),
                                      PG_GETARG_DATUM(0), PG_GETARG_DATUM(1),
                                      PG_GETARG_DATUM(2));
-    if (slot)
+    if (set)
     {
         text *out = DatumGetTextPP(result);
         int bytes = VARSIZE_ANY_EXHDR(out);
 
-        if (bytes <= TEXT_SLOT_BYTES - len)
+        /* Non-matches return the original input, including its suffix.
+         * Never share such a result, even if the key spans the full input. */
+        if (bytes <= TEXT_SLOT_BYTES - len &&
+            !(prefix && bytes == VARSIZE_ANY_EXHDR(input) &&
+              memcmp(VARDATA_ANY(out), VARDATA_ANY(input), bytes) == 0))
         {
-            if (!slot->data)
+            if (!set->data)
             {
-                slot->data = MemoryContextAlloc(fl->fn_mcxt, TEXT_SLOT_BYTES);
+                set->data = MemoryContextAlloc(fl->fn_mcxt, TEXT_SLOT_BYTES);
                 metrics.text_allocated += TEXT_SLOT_BYTES;
             }
-            slot->len = len;
-            memcpy(slot->data, VARDATA_ANY(input), len);
-            memcpy(slot->data + len, VARDATA_ANY(out), bytes);
-            slot->result = bytes;
+            remember_text(set, hash, input, len, out, bytes);
         }
         else
             ++metrics.text_bypass;
@@ -721,6 +891,7 @@ sc_column_encode(PG_FUNCTION_ARGS)
     timer_stop(start, &metrics.encode_ns);
     start = timer_start();
 
+    sc_compress_columns(columns, width, compression, &metrics.trials, &metrics.saved);
     pq_begintypsend(&out);
     appendBinaryStringInfo(&out, "SCC1", 4);
     pq_sendint32(&out, 0);
@@ -729,14 +900,12 @@ sc_column_encode(PG_FUNCTION_ARGS)
     for (int i = 0; i < width; ++i)
     {
         Form_pg_attribute a = TupleDescAttr(desc, i);
-        bytea *b = sc_compress_body("SCV1", columns[i].data, columns[i].len, 9);
+        bytea *b = (bytea *) columns[i].data;
 
         pq_sendint32(&out, wire_type(a->atttypid));
         pq_sendint32(&out, a->atttypmod);
         pq_sendint32(&out, columns[i].len);
         pq_sendint32(&out, VARSIZE(b) - VARHDRSZ);
-        pfree(columns[i].data);
-        columns[i].data = (char *) b;
     }
     crc = directory_crc(out.data + VARHDRSZ, header);
     memcpy(out.data + VARHDRSZ + 4, &crc, 4);
@@ -852,9 +1021,16 @@ sc_init_columns(void)
     dlist_init(&lru);
     for (int i = 0; i < BUCKETS; ++i)
         dlist_init(&buckets[i]);
+    DefineCustomEnumVariable("sensor_compress.archive_compression",
+                             "Choose Zstandard strategies for new SCC1 columns.", NULL,
+                             &compression, SC_BALANCED, compression_options, PGC_USERSET, 0,
+                             NULL, NULL, NULL);
     DefineCustomBoolVariable("sensor_compress.enable_columnar_writes",
                              "Write SCC1 on eligible, configured archives.", NULL,
                              &enable_writes, true, PGC_USERSET, 0, NULL, NULL, NULL);
+    DefineCustomBoolVariable("sensor_compress.enable_archive_fast_output",
+                             "Use fixed offsets for eligible dense archive projections.", NULL,
+                             &fast_output, true, PGC_USERSET, 0, NULL, NULL, NULL);
     DefineCustomBoolVariable("sensor_compress.enable_archive_timing",
                              "Collect binary codec phase timings for this backend.", NULL,
                              &enable_timing, false, PGC_USERSET, 0, NULL, NULL, NULL);
@@ -978,6 +1154,26 @@ retain(Vector *v)
     ++entries;
 }
 
+/* The caller has consumed and checked the four wire length bytes before
+ * data. A short varlena needs no alignment, a four-byte header does. */
+static inline Datum
+vector_text(char *data, int len, int *in_place)
+{
+    if (len <= VARATT_SHORT_MAX - VARHDRSZ_SHORT)
+    {
+        SET_VARSIZE_SHORT(data - VARHDRSZ_SHORT, len + VARHDRSZ_SHORT);
+        ++*in_place;
+        return PointerGetDatum(data - VARHDRSZ_SHORT);
+    }
+    if (PointerIsAligned(data, uint32))
+    {
+        SET_VARSIZE(data - VARHDRSZ, len + VARHDRSZ);
+        ++*in_place;
+        return PointerGetDatum(data - VARHDRSZ);
+    }
+    return PointerGetDatum(cstring_to_text_with_len(data, len));
+}
+
 static Datum
 read_value(Form_pg_attribute a, StringInfo src, int *in_place)
 {
@@ -1026,27 +1222,8 @@ read_value(Form_pg_attribute a, StringInfo src, int *in_place)
                     (a->atttypid == BPCHAROID && chars != a->atttypmod - VARHDRSZ))
                     sc_corrupt();
             }
-            /* Dense text vectors own the decompressed buffer. The four
-             * length bytes immediately before p have already been consumed.
-             * Short varlenas need no alignment. Never write a four-byte
-             * header at an unaligned address or touch the compressed input. */
             if (in_place)
-            {
-                char *data = src->data + src->cursor - len;
-
-                if (len <= VARATT_SHORT_MAX - VARHDRSZ_SHORT)
-                {
-                    SET_VARSIZE_SHORT(data - VARHDRSZ_SHORT, len + VARHDRSZ_SHORT);
-                    ++*in_place;
-                    return PointerGetDatum(data - VARHDRSZ_SHORT);
-                }
-                if (PointerIsAligned(data, uint32))
-                {
-                    SET_VARSIZE(data - VARHDRSZ, len + VARHDRSZ);
-                    ++*in_place;
-                    return PointerGetDatum(data - VARHDRSZ);
-                }
-            }
+                return vector_text(src->data + src->cursor - len, len, in_place);
             return PointerGetDatum(cstring_to_text_with_len(p, len));
         case BYTEAOID:
             return PointerGetDatum(cstring_to_text_with_len(p, len));
@@ -1083,6 +1260,42 @@ read_value(Form_pg_attribute a, StringInfo src, int *in_place)
     }
 }
 
+static bool
+all_present(StringInfo src, int n)
+{
+    for (int i = 0; i < n / 8; ++i)
+        if ((unsigned char) src->data[i] != 0xff)
+            return false;
+    if (n % 8 && (unsigned char) src->data[n / 8] != (1 << (n % 8)) - 1)
+        return false;
+    return true;
+}
+
+/* A single pass over an unbounded text/varchar stream. Check every length
+ * before advancing, including the last record. Preserve UTF8 validation. */
+static void
+decode_text(Vector *v, StringInfo src, int *in_place)
+{
+    char *p = src->data + src->cursor;
+    char *end = src->data + src->len;
+
+    memset(v->nulls, false, v->nrows * sizeof(bool));
+    for (int i = 0; i < v->nrows; ++i)
+    {
+        uint32 len;
+
+        if (end - p < 4)
+            sc_corrupt();
+        len = read32(p);
+        p += 4;
+        if (len > end - p || (len && !pg_verify_mbstr(PG_UTF8, p, len, true)))
+            sc_corrupt();
+        v->values[i] = vector_text(p, len, in_place);
+        p += len;
+    }
+    src->cursor = p - src->data;
+}
+
 /* Full projections with no NULLs have a contiguous fixed-width payload.
  * Check the exact length and presence bitmap once. Keep typmod rounding,
  * sparse selections and nullable columns on the normal receive path. */
@@ -1095,12 +1308,7 @@ decode_dense(Form_pg_attribute a, Vector *v, StringInfo src)
     const char *data = src->data + src->cursor;
 
     if (!(sc_integer_type(type) || timestamp || type == FLOAT4OID || type == FLOAT8OID) ||
-        src->len - src->cursor != n * a->attlen)
-        return false;
-    for (int i = 0; i < n / 8; ++i)
-        if ((unsigned char) src->data[i] != 0xff)
-            return false;
-    if (n % 8 && (unsigned char) src->data[n / 8] != (1 << (n % 8)) - 1)
+        src->len - src->cursor != n * a->attlen || !all_present(src, n))
         return false;
     memset(v->nulls, false, n * sizeof(bool));
     if (a->attlen == 8)
@@ -1232,10 +1440,18 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     v->rawlen = rawlen;
     /* Further predicates can shrink the row list again. Preserve the source
      * indexes for their values. Only final output columns can pack densely. */
+    v->complete = kept == n;
     v->compact = !predicate && kept < n;
     v->values = palloc0(sizeof(Datum) * (v->compact ? kept : n));
     v->nulls = palloc(sizeof(bool) * (v->compact ? kept : n));
-    if (kept == n && decode_dense(a, v, &src))
+    if (reuse_text && a->atttypmod < 0 && all_present(&src, n))
+    {
+        decode_text(v, &src, &in_place);
+        stats->restored += n;
+        metrics.dense_text += n;
+        next = n;
+    }
+    else if (kept == n && decode_dense(a, v, &src))
     {
         stats->restored += n;
         stats->dense += n;
@@ -1513,6 +1729,97 @@ emit_cached(ReturnSetInfo *rs, Vector **vectors, int count, int n, int kept, con
     return true;
 }
 
+/* For dense, non-null, by-value projections, PostgreSQL's aligned offsets
+ * are constant throughout a block. One trailing inline text field may vary
+ * in size. Use the same scratch tuple for all rows. tuplestore_puttuple
+ * copies it before returning. Nullable, partly decoded predicates and wider layouts fall back. */
+static bool
+emit_dense(ReturnSetInfo *rs, Vector **vectors, int count, int n, int kept, const int *rows)
+{
+    TupleDesc desc = rs->setDesc;
+    Vector *fields[16] = {0};
+    int offsets[16], lengths[16];
+    int fixed = count;
+    int prefix = MAXALIGN(SizeofHeapTupleHeader);
+    int capacity;
+    HeapTupleData tuple = {0};
+    HeapTupleHeader header;
+
+    if (!fast_output || !kept || !count || count > lengthof(fields) || count != desc->natts)
+        return false;
+    for (int j = 0; j < count; ++j)
+    {
+        Vector *v = vectors[j];
+
+        if ((!v->complete && !v->compact) || v->out < 0 || v->out >= count || fields[v->out] ||
+            memchr(v->nulls, true, (v->compact ? kept : n) * sizeof(bool)))
+            return false;
+        fields[v->out] = v;
+    }
+    for (int j = 0; j < count; ++j)
+    {
+        Form_pg_attribute a = TupleDescAttr(desc, j);
+
+        if (a->attisdropped || a->atttypid != fields[j]->type)
+            return false;
+        if (j == count - 1 && sc_text_type(a->atttypid))
+        {
+            --fixed;
+            break;
+        }
+        if (!a->attbyval || a->attlen <= 0)
+            return false;
+        offsets[j] = att_align_nominal(prefix, a->attalign);
+        lengths[j] = a->attlen;
+        prefix = offsets[j] + a->attlen;
+    }
+    capacity = prefix + (fixed == count ? 0 : 256);
+    tuple.t_data = header = palloc0(capacity);
+    header->t_hoff = MAXALIGN(SizeofHeapTupleHeader);
+    HeapTupleHeaderSetNatts(header, count);
+    HeapTupleHeaderSetTypeId(header, desc->tdtypeid);
+    HeapTupleHeaderSetTypMod(header, desc->tdtypmod);
+    if (fixed != count)
+        header->t_infomask |= HEAP_HASVARWIDTH;
+    for (int r = 0; r < kept; ++r)
+    {
+        int pos = rows ? rows[r] : r;
+
+        if ((r & 1023) == 0)
+            CHECK_FOR_INTERRUPTS();
+        tuple.t_len = prefix;
+        if (fixed != count)
+        {
+            Vector *v = fields[fixed];
+            text *str = DatumGetTextPP(v->values[v->compact ? r : pos]);
+            int offset = VARATT_IS_SHORT(str) ? prefix : INTALIGN(prefix);
+            int len = VARSIZE_ANY(str);
+
+            tuple.t_len = offset + len;
+            if (tuple.t_len > capacity)
+            {
+                capacity = Max(2 * capacity, tuple.t_len);
+                tuple.t_data = header = repalloc(header, capacity);
+            }
+            /* A previous short varlena can occupy long-header padding. */
+            if (offset != prefix)
+                memset((char *) header + prefix, 0, offset - prefix);
+            memcpy((char *) header + offset, str, len);
+        }
+        for (int j = 0; j < fixed; ++j)
+        {
+            Vector *v = fields[j];
+
+            store_att_byval((char *) header + offsets[j], v->values[v->compact ? r : pos], lengths[j]);
+        }
+        HeapTupleHeaderSetDatumLength(header, tuple.t_len);
+        tuplestore_puttuple(rs->setResult, &tuple);
+    }
+    pfree(header);
+    metrics.fast_rows += kept;
+    return true;
+}
+
 static void
 read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
              bytea *mask, bool placeholder, ArrayType *program, ArrayType *bounds,
@@ -1684,7 +1991,8 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     metrics.emitted += kept;
     metrics.output_columns += (uint64) kept * rs->setDesc->natts;
     start = timer_start();
-    if (emit_cached(rs, vectors, count, n, kept, rows, values, nulls))
+    if (emit_cached(rs, vectors, count, n, kept, rows, values, nulls) ||
+        emit_dense(rs, vectors, count, n, kept, rows))
         kept = 0;  /* Already sent all rows to the tuplestore. */
     for (int r = 0; r < kept; ++r)
     {
@@ -1854,7 +2162,10 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         ",\"cache_admissions\":" UINT64_FORMAT ",\"admission_skips\":" UINT64_FORMAT
         ",\"admission_probes\":" UINT64_FORMAT ",\"admission_reuses\":" UINT64_FORMAT
         ",\"cache_copy_bytes\":" UINT64_FORMAT ",\"skipped_copy_bytes\":" UINT64_FORMAT
+        ",\"compression_trials\":" UINT64_FORMAT ",\"compression_saved_bytes\":" UINT64_FORMAT
+        ",\"fast_output_rows\":" UINT64_FORMAT ",\"dense_text_rows\":" UINT64_FORMAT
         ",\"text_allocated_bytes\":" UINT64_FORMAT
+        ",\"regexp_prefix_keys\":" UINT64_FORMAT ",\"regexp_prefix_hits\":" UINT64_FORMAT
         ",\"regexp_calls\":" UINT64_FORMAT
         ",\"regexp_hits\":" UINT64_FORMAT ",\"regexp_bypasses\":" UINT64_FORMAT
         ",\"cache_bytes\":%zu,\"entries\":%d,\"timing_ns\":{"
@@ -1877,7 +2188,8 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         metrics.oversize, metrics.parallel_bypasses,
         metrics.admissions, metrics.admission_skips, metrics.admission_probes,
         metrics.admission_reuses, metrics.copy_bytes, metrics.skipped_copy_bytes,
-        metrics.text_allocated,
+        metrics.trials, metrics.saved, metrics.fast_rows, metrics.dense_text,
+        metrics.text_allocated, metrics.prefix_keys, metrics.prefix_hits,
         metrics.text_calls, metrics.text_hits, metrics.text_bypass,
         used_bytes, entries, metrics.text_ns, metrics.slice_ns, metrics.lookup_ns,
         metrics.compare_ns, metrics.size_ns, metrics.encode_ns,

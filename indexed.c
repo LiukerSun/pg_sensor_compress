@@ -48,6 +48,7 @@ typedef struct
 typedef struct
 {
     const unsigned char *bits;
+    int bytes;
     int width;
     bool patched;
     uint64 exceptions[SEGMENT_MAX];
@@ -179,7 +180,8 @@ prediction(enum Model model, int i, int t, int64 d, int64 c)
 }
 
 static void
-try_model(Segment *s, const int64 *y, int64 step, enum Model model, int64 d, int64 c)
+try_model(Segment *s, int64 origin, const int64 *units, int64 step,
+          enum Model model, int64 d, int64 c)
 {
     int64 low = 0;
     int64 high = 0;
@@ -189,25 +191,32 @@ try_model(Segment *s, const int64 *y, int64 step, enum Model model, int64 d, int
 
     if (d < -MAX_COEFF || d > MAX_COEFF || c < -MAX_COEFF || c > MAX_COEFF)
         return;
-    for (int i = 1; i < s->n; i++)
-    {
-        int64 z = (y[i] - y[0]) / step - prediction(model, i, s->n-1, d, c);
-
-        low = Min(low, z);
-        high = Max(high, z);
-    }
-    /* Keep every grid value minus base (and its inverse) representable. */
-    if (pg_mul_s64_overflow(low, step, &base) ||
-        pg_add_s64_overflow(y[0], base, &base) ||
-        base < MAX_GRID - PG_INT64_MAX)
-        return;
-    width = num_bits(high - low);
-    bytes = 2 + varbytes(zigzag(base)) + varbytes(step) +
-            packed_size(s->n, width) + s->corrections.bytes;
+    /* The residual range can only grow. Even a one-byte base and the
+     * smallest possible residual width must improve the current winner. */
+    bytes = 2 + varbytes(step) + s->corrections.bytes;
     if (model != BASE)
         bytes += varbytes(zigzag(d));
     if (model == QUADRATIC)
         bytes += varbytes(zigzag(c));
+    if (bytes + 1 >= s->vbytes)
+        return;
+    for (int i = 1; i < s->n; i++)
+    {
+        int64 z = units[i] - prediction(model, i, s->n-1, d, c);
+
+        low = Min(low, z);
+        high = Max(high, z);
+        if ((i & 15) == 0 &&
+            bytes + 1 + packed_size(s->n, num_bits(high - low)) >= s->vbytes)
+            return;
+    }
+    /* Keep every grid value minus base (and its inverse) representable. */
+    if (pg_mul_s64_overflow(low, step, &base) ||
+        pg_add_s64_overflow(origin, base, &base) ||
+        base < MAX_GRID - PG_INT64_MAX)
+        return;
+    width = num_bits(high - low);
+    bytes += varbytes(zigzag(base)) + packed_size(s->n, width);
     if (bytes < s->vbytes)
     {
         s->model = model;
@@ -227,6 +236,7 @@ fit_values(Segment *s, const Input *in)
     int n = s->n;
     int t = n - 1;
     int64 step = 0;
+    int64 units[SEGMENT_MAX];
     double slope = 0;
     double curve = 0;
     double variance = 0;
@@ -242,10 +252,14 @@ fit_values(Segment *s, const Input *in)
         if (y[i] == PG_INT64_MIN)
             return;
         diff = y[i] - y[0];
-        step = gcd64(step, diff < 0 ? -diff : diff);
+        if (step != 1)
+            step = gcd64(step, diff < 0 ? -diff : diff);
     }
     s->corrections = choose_layout(in->corrections + s->first, n);
-    try_model(s, y, step ? step : 1, BASE, 0, 0);
+    /* All predictors use precisely the same integral quotient. */
+    for (int i = 0; i < n; ++i)
+        units[i] = step > 1 ? (y[i] - y[0]) / step : y[i] - y[0];
+    try_model(s, y[0], units, step ? step : 1, BASE, 0, 0);
     if (!step || n < 4)
         return;
 
@@ -253,7 +267,7 @@ fit_values(Segment *s, const Input *in)
      * point here. Coefficients are rounded once and the decoder uses integers. */
     for (int i = 0; i < n; i++)
     {
-        double z = (y[i] - y[0]) / step;
+        double z = units[i];
         double w = i * (t-i) - t * (t-1) / 6.0;
 
         slope += (2*i-t) * z;
@@ -262,9 +276,13 @@ fit_values(Segment *s, const Input *in)
     }
     d = (int64) round(6 * slope / (n * (n+1)));
     c = (int64) round(t * t * curve / (4 * variance));
-    try_model(s, y, step, LINEAR, d, 0);
-    try_model(s, y, step, QUADRATIC, d, c);
-    try_model(s, y, step, DECAY, (y[t]-y[0])/step, 0);
+    try_model(s, y[0], units, step, LINEAR, d, 0);
+    try_model(s, y[0], units, step, QUADRATIC, d, c);
+    try_model(s, y[0], units, step, DECAY, units[t], 0);
+    /* Least squares minimizes mean error. Endpoint interpolation can
+     * instead minimize the maximum residual width on a noisy ramp. */
+    if (units[t] != d)
+        try_model(s, y[0], units, step, LINEAR, units[t], 0);
 }
 
 static Segment
@@ -420,12 +438,26 @@ take(Reader *r, uint64 n)
 }
 
 static uint64
-read_bits(const unsigned char *data, int width, int index)
+read_bits(const unsigned char *data, int bytes, int width, int index)
 {
     uint64 x = 0;
     int pos = index * width;
     int shift = 0;
 
+    if (!width)
+        return 0;
+    /* Avoid byte-at-a-time extraction for common small deltas. Never read
+     * past the packed field, including at the end of a truncated frame. */
+    if (width <= 25 && (pos >> 3) + sizeof(uint32) <= bytes)
+    {
+        uint32 word;
+
+        memcpy(&word, data + (pos >> 3), sizeof(word));
+#ifdef WORDS_BIGENDIAN
+        word = pg_bswap32(word);
+#endif
+        return (word >> (pos & 7)) & ((1U << width) - 1);
+    }
     while (shift < width)
     {
         int size = Min(width-shift, 8-(pos & 7));
@@ -448,7 +480,8 @@ read_column(Reader *r, Column *col, int n)
     col->patched = (code & 128) != 0;
     if (col->width > 64)
         sc_corrupt();
-    col->bits = take(r, packed_size(n, col->width));
+    col->bytes = packed_size(n, col->width);
+    col->bits = take(r, col->bytes);
     if (col->patched)
     {
         memset(col->exceptions, 0, n * sizeof(uint64));
@@ -472,7 +505,7 @@ column_value(const Column *col, int i)
 {
     if (col->patched && col->exceptions[i])
         return col->exceptions[i];
-    return read_bits(col->bits, col->width, i);
+    return read_bits(col->bits, col->bytes, col->width, i);
 }
 
 static void
@@ -516,7 +549,7 @@ scan_values(Reader r, ScanStats *scan, const int64 *times, int n, int left, int 
         read_column(&r, &corrections, n);
         for (int i = left; i < right; i++)
         {
-            int64 offset = (int64) read_bits(bits, width, i);
+            int64 offset = (int64) read_bits(bits, packed_size(n, width), width, i);
             int64 pred = prediction(model, i, n-1, d, c);
             int64 units;
             int64 diff;

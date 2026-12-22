@@ -1,6 +1,6 @@
 # ClickBench 复现手册
 
-[1.8.6 实测](../../docs/1.8.6/benchmarks/README.md) · [1.8.5 实测](../../docs/1.8.5/benchmarks/README.md) · [1.8.4 实测](../../docs/1.8.4/benchmarks/README.md) · [1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
+[1.8.7 实测](../../docs/1.8.7/benchmarks/README.md) · [1.8.6 实测](../../docs/1.8.6/benchmarks/README.md) · [1.8.5 实测](../../docs/1.8.5/benchmarks/README.md) · [1.8.4 实测](../../docs/1.8.4/benchmarks/README.md) · [1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
 ## GitHub Actions 手动运行
 
@@ -29,16 +29,16 @@ cd "$work"
 sample="$src/benchmarks/clickbench/sample.py"
 python3 "$sample" --prepare
 python3 "$sample" --suite clickbench --rounds 9 --serial --include-on-demand --profile-scans \
-    --candidate-version 1.8.6 --output sample.json
+    --candidate-version 1.8.7 --output sample.json
 ```
 
 脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。
 
 `--include-on-demand` 要求两份归档的块范围、行数和压缩内容摘要相同。计时后复查 Q1、Q3、Q4、Q7 的列读取。四组共 1,548 次计时和 172 次首次访问。复算报告会检查每组结果、统计字节和解码计数。验证旧版时去掉 `--include-on-demand` 和 `--profile-scans` 并传入对应版本。
 
-`--profile-scans` 在所有正式计时结束后，回放 ClickBench Q2、Q5、Q6、Q8、Q11、Q13、Q17～Q19、Q21～Q25、Q28、Q29、Q31、Q34、Q35、Q39、Q41 各一次。计时阶段关闭解码缓存和内部计时，回放阶段开启内部计时并复核结果摘要。默认组和按需组的列计数及分阶段耗时保存在各查询的 `scan_metrics` 中。用 `--compare` 比较 1.8.4 与 1.8.5 时还会检查两版压缩块的摘要并记录旧版计数。1.8.1 新增的 `columns.*.in_place` 统计复用解压缓冲区的文本值数。
+`--profile-scans` 在所有正式计时结束后，回放 ClickBench Q2、Q5、Q6、Q8、Q11、Q13、Q17～Q19、Q21～Q25、Q28、Q29、Q31、Q33、Q34、Q35、Q39、Q41 各一次。计时阶段关闭解码缓存和内部计时，回放阶段开启内部计时并复核结果摘要。默认组和按需组的列计数及分阶段耗时保存在各查询的 `scan_metrics` 中。用 `--compare` 比较 1.8.4 与 1.8.5 时还会检查两版压缩块的摘要并记录旧版计数。1.8.1 新增的 `columns.*.in_place` 统计复用解压缓冲区的文本值数。
 
-在版本对照和四组对照中，`--profile-scans` 还会复核 Q1、Q3、Q4、Q7、Q30，并对 Q3、Q4、Q30 单独执行 `EXPLAIN (ANALYZE, BUFFERS, TIMING ON, FORMAT JSON)`。该次执行的读取计数和节点计划分别保存在 `aggregate_metrics` 和 `aggregate_plans`。1.8.2 的 `summarized_rows` 记录在读取器内汇总的输入行数，`timing_ns.aggregate` 记录块内整数汇总用时。Q19、Q28、Q29 的独立执行计划包含 SERIALIZE TEXT，Q19 保存在 `group_plans`，后两条保存在 `text_plans`。1.8.5 的 `columns.*.dense` 记录整列定宽还原的值数。节点时间包含子节点，不与读取阶段重复相加。
+在版本对照和四组对照中，`--profile-scans` 还会复核 Q1、Q3、Q4、Q7、Q30，并对 Q3、Q4、Q30 单独执行 `EXPLAIN (ANALYZE, BUFFERS, TIMING ON, FORMAT JSON)`。该次执行的读取计数和节点计划分别保存在 `aggregate_metrics` 和 `aggregate_plans`。1.8.2 的 `summarized_rows` 记录在读取器内汇总的输入行数，`timing_ns.aggregate` 记录块内整数汇总用时。Q19、Q33、Q28、Q29 的独立执行计划包含 SERIALIZE TEXT，前两条保存在 `group_plans`，后两条保存在 `text_plans`。1.8.5 的 `columns.*.dense` 记录整列定宽还原的值数。节点时间包含子节点，不与读取阶段重复相加。1.8.7 另对 Q29 去掉 HAVING 后的全部分组按键排序，逐字节比对原生结果，保存行数和摘要。
 
 在独占的本地 Linux 实例上追加 `--sample-memory` 可复现 [1.7.0 的内存采样](../../docs/1.7.0/benchmarks/README.md#短时并发内存)。脚本与服务器需共享 PID 命名空间，执行账户需能够读取服务器进程的 `/proc/<pid>/smaps_rollup`。先结束串行计时，再分别用四个连接并发执行 Q3、Q4 各九轮。该选项不在 GitHub 工作流中自动开启。
 
@@ -100,6 +100,33 @@ python3 "$sample" --compare "$work/baseline" --candidate-dir "$work/candidate" \
 第一轮保留默认预计算。第二轮的 `--compare-on-demand` 要求 `--compare` 和 `--profile-scans`，两版均按需计算，确认两侧未存储列统计且压缩块摘要相同。两轮都记录各自的原生 PG 基线。四组统计策略对照另用上面的 `--include-on-demand` 命令，复现 1.8.5 本地报告时加 `--candidate-dir "$work/candidate"`。每轮都用独立输出文件。
 
 脚本只在创建扩展的连接设置 `extension_control_path`。记录实际 `extversion` 和 C 函数的 `probin`，并校验独立目录中的模块绝对路径和 SHA-256。可对同一 SQL 版本的不同模块做比较。仅在候选构建使用旧式行数组载荷时加 `--profile-decoder`，单独预热并测量解压字节、还原数组、逐行计数三条累计耗时，结果在 `decoder_ms`。
+
+### 复现 1.8.7 对照
+
+使用前面的 `build_archive_module` 函数，在已准备好固定样本的工作目录中执行。`HEAD` 应为本版源码。两次默认策略分别发起独立运行，保留全部结果。
+
+```bash
+build_archive_module v1.8.6 "$work/base186"
+build_archive_module HEAD "$work/build187"
+args=(--candidate-dir "$work/build187" --candidate-version 1.8.7 --suite clickbench --rounds 9 --serial --profile-scans)
+base=(--compare "$work/base186" --baseline-version 1.8.6)
+python3 -B "$sample" "${args[@]}" --include-on-demand --output click.json
+python3 -B "$sample" "${args[@]}" "${base[@]}" --output compare.json
+python3 -B "$sample" "${args[@]}" "${base[@]}" --compare-on-demand --output demand.json
+python3 -B "$sample" "${args[@]}" "${base[@]}" --output confirm.json
+```
+
+以下是追加的手动测试。`compression` 对照同一 ClickBench 样本的三种压缩策略，`mixed-click` 进行普通表混合回放。`wave`、`paired`、`mixed-wave` 和 `retention` 独立使用合成波形。需要本机独占的 Linux PostgreSQL 18 试验实例、`pgstattuple` 和本地数据目录读取权限。以集群所有者在试验环境中串行运行。脚本只操作本次新建的随机数据库，退出时删除这些数据库。请勿在业务实例上运行。`paired` 的两侧各用独立库、独立模块。同一时刻不跑其他任务，避免干扰 WAL 与文件系统读数。
+
+```bash
+for suite in compression mixed-click wave paired mixed-wave retention; do
+    python3 -B "$src/benchmarks/lifecycle.py" "$suite" \
+        --candidate-dir "$work/build187" --baseline-dir "$work/base186" \
+        --output "$suite.json"
+done
+```
+
+[归档策略与查询报告](../../docs/1.8.7/benchmarks/README.md)和[生命周期报告](../../docs/1.8.7/benchmarks/lifecycle.md)列出计量口径。保留每次查询和写入时间、分批计数、时间曲线及原始摘要。历史文件可执行 `sha256sum -c SHA256SUMS` 离线校验。
 
 ### 复现 1.8.6 对照
 

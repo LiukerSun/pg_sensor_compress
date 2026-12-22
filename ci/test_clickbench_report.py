@@ -19,7 +19,7 @@ def archived():
 
 class ClickBenchReportTest(unittest.TestCase):
     def test_published_tables(self):
-        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6"):
+        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7"):
             with self.subTest(version=version):
                 folder = ROOT / "docs" / version / "benchmarks"
                 raw = (folder / "click.json.gz").read_bytes()
@@ -55,6 +55,37 @@ class ClickBenchReportTest(unittest.TestCase):
             if row.startswith("| Q") or row.startswith("| **Sum"):
                 self.assertIn(row.replace("Sum of medians", "合计"), report)
         return raw, versions
+
+    def test_prefix_and_projection(self):
+        for demand in (False, True):
+            raw, run = self.check_version_comparison("1.8.6", "1.8.7", on_demand=demand)
+            self.assertEqual(run["previous"]["block_digest"], run["archive"]["block_digest"])
+            for corrupt in [
+                lambda q: q[28].update(group_rows=0),
+                lambda q: q[28]["group_sha256"].update(on="wrong"),
+                lambda q: q[28]["scan_metrics"]["on"].update(regexp_prefix_hits=100001),
+                lambda q: q[27]["scan_metrics"]["on"].update(dense_text_rows=0),
+                lambda q: q[18]["scan_metrics"]["on"].update(fast_output_rows=0),
+                lambda q: q[32]["group_plans"].pop("previous"),
+                lambda q: q[32]["scan_metrics"]["on"]["columns"].pop("8"),
+            ]:
+                data = json.loads(raw)
+                corrupt(data["queries"])
+                with self.assertRaises(ValueError):
+                    render(data, "f" * 40)
+
+    def test_repeat_default(self):
+        folder = ROOT / "docs/1.8.7/benchmarks"
+        repeat = json.loads(gzip.decompress((folder / "confirm.json.gz").read_bytes()))
+        first = json.loads(gzip.decompress((folder / "compare.json.gz").read_bytes()))
+        for arm in ("previous", "archive"):
+            for key in ("version", "module_sha256", "block_digest", "total_bytes", "metadata_bytes"):
+                self.assertEqual(first[arm][key], repeat[arm][key])
+        self.assertEqual(first["row_digest"], repeat["row_digest"])
+        report = (folder / "README.md").read_text(encoding="utf8")
+        for row in render(repeat, "f" * 40).splitlines():
+            if row.startswith(("| Q", "| **Sum")):
+                self.assertIn(row.replace("Sum of medians", "合计"), report)
 
     def test_archive_windows(self):
         for demand in (False, True):
