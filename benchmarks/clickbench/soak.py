@@ -3,8 +3,10 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime
+import hashlib
 import math
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -58,7 +60,13 @@ def run(args):
     lines = Path("queries.sql").read_text().splitlines()
     with sample.databases(2) as (plain, db), ExitStack() as stack:
         sample.load(plain, False)
-        info = sample.load(db, True, args.candidate_dir, "1.8.5")
+        info = sample.load(db, True, args.candidate_dir, args.candidate_version)
+        if not args.candidate_dir:
+            if info["module"] != "$libdir/sensor_compress":
+                raise ValueError("Expected the installed sensor_compress module")
+            libdir = subprocess.check_output(["pg_config", "--pkglibdir"], text=True).strip()
+            module = Path(libdir) / "sensor_compress.so"
+            info["module_sha256"] = hashlib.sha256(module.read_bytes()).hexdigest()
         info["block_digest"] = sample.block_digest(db)
         digest = sample.fingerprint(plain, "hits")
         if digest != sample.fingerprint(db, "hits_all"):
@@ -140,13 +148,17 @@ def run(args):
         save(args.output, report)
         checkpoint.unlink()
         if not continuous(report):
+            if args.require_continuous:
+                raise ValueError("Timing gap in saved results")
             print("Saved results with a timing gap. Do not count this as a continuous run.",
                   file=sys.stderr)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--candidate-dir", type=Path, required=True)
+    p.add_argument("--candidate-dir", type=Path, help="Default: local installed PG18 package")
+    p.add_argument("--candidate-version", default="1.8.5")
+    p.add_argument("--require-continuous", action="store_true")
     p.add_argument("--seconds", type=int, default=7200)
     p.add_argument("--interval", type=float, default=2, help="Minimum seconds between rotation starts")
     p.add_argument("--output", type=Path, required=True)

@@ -243,8 +243,13 @@ class ClickBenchReportTest(unittest.TestCase):
     def test_only_manual_performance(self):
         workflows = ROOT / ".github/workflows"
         click = (workflows / "clickbench.yml").read_text(encoding="utf8")
-        self.assertEqual(click.split("\non:\n", 1)[1].split("\n\n", 1)[0].strip(),
-                         "workflow_dispatch:")
+        triggers = click.split("\non:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertEqual([line for line in triggers if not line.startswith("    ")],
+                         ["  workflow_dispatch:"])
+        self.assertIn("      soak:", triggers)
+        self.assertIn("        default: false", triggers)
+        self.assertIn("--seconds 7200 --interval 2", click)
+        self.assertIn("--require-continuous", click)
         self.assertIn("--suite clickbench --rounds 9 --serial", click)
         self.assertIn("--include-on-demand", click)
         self.assertIn("--profile-scans", click)
