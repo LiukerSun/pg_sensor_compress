@@ -1,6 +1,7 @@
 """Replay published 1.8.5 ClickBench data without starting PostgreSQL."""
 from datetime import datetime
 import gzip
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -23,13 +24,17 @@ class AdmissionEvidence(unittest.TestCase):
         cls.main = load("click")
         cls.admission = load("admission")
 
-    def verify_identity(self, data):
+    def verify_identity(self, data, *, installed=False):
         self.assertEqual(data["revision"], sample.REV)
         self.assertEqual(data["hashes"], sample.HASHES)
         self.assertEqual(data["rows"], sample.ROWS)
         self.assertEqual(data["row_digest"], self.main["row_digest"])
         candidate = data.get("archive", data.get("module"))
-        self.assertEqual(candidate["module_sha256"], self.main["archive"]["module_sha256"])
+        if installed:
+            self.assertEqual(candidate["version"], "1.8.5")
+            self.assertEqual(candidate["module_sha256"], data["environment"]["module_sha256"])
+        else:
+            self.assertEqual(candidate["module_sha256"], self.main["archive"]["module_sha256"])
         if "archive" in data:
             self.assertEqual(candidate["block_digest"], self.main["archive"]["block_digest"])
             for q, value in data["query_sha256"].items():
@@ -122,8 +127,8 @@ class AdmissionEvidence(unittest.TestCase):
                 self.assertEqual(k == "parallel", any(w["start"] <= s["at"] <= w["end"]
                                  for w in g["inserts"] for s in g["workers"] if s["pids"]))
 
-    def verify_checkpoints(self, d):
-        self.verify_identity(d)
+    def verify_checkpoints(self, d, *, installed=False):
+        self.verify_identity(d, installed=installed)
         self.assertEqual(d["budgets_mib"], list(soak.BUDGETS))
         self.assertEqual(len(set(d["pids"])), len(soak.BUDGETS))
         self.assertEqual(d["duration_s"], 7200)
@@ -156,6 +161,21 @@ class AdmissionEvidence(unittest.TestCase):
         self.assertGreater(prev["clients"][1]["misses"], prev["clients"][1]["hits"])
         self.assertEqual(prev["clients"][3]["misses"], d["checkpoints"][0]["clients"][3]["misses"])
         return prev
+
+    def test_continuous_clickbench_rotation(self):
+        # The same v1.8.5 source on an independent x86-64 package runner.
+        raw = gzip.decompress((ROOT / "docs/1.8.6/benchmarks/soak.json.gz").read_bytes())
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         "7f619ac7a209cfa9994c8b650a7420999a9650647ad851cb0f892b8d63c3426e")
+        d = json.loads(raw)
+        last = self.verify_checkpoints(d, installed=True)
+        self.assertTrue(soak.continuous(d))
+        self.assertEqual(last["cycles"], d["cycles"])
+        self.assertEqual(d["verified_queries"], d["cycles"] * len(soak.QUERIES) * len(soak.BUDGETS))
+        self.assertEqual(len(d["checkpoints"]), 121)
+        for key in ("after_clear", "second_clear"):
+            self.assertEqual([r["cache_bytes"] for r in d[key]], [0]*4)
+        self.assertEqual([r["cache_bytes"] > 0 for r in d["refill"]], [False, True, True, True])
 
     def test_soak_with_gaps(self):
         for name in ("soak-with-gap", "soak-with-gap-2"):
