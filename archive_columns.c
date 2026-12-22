@@ -27,6 +27,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
+#include "utils/timestamp.h"
 #include "utils/typcache.h"
 #include "codec.h"
 
@@ -57,7 +58,7 @@ static const Oid wire_types[] = {
 
 typedef struct
 {
-    uint64 requests, packed, decoded, raw, restored, in_place;
+    uint64 requests, packed, decoded, raw, restored, in_place, dense;
     int32 last_offset, last_length;
 } ColumnStats;
 
@@ -71,6 +72,8 @@ typedef struct
     uint64 slice_ns, lookup_ns, compare_ns, comparisons;
     uint64 tuple_hits, tuple_builds, tuple_bypasses, subset_hits;
     uint64 oversize, parallel_bypasses;
+    uint64 admissions, admission_skips, admission_probes, admission_reuses;
+    uint64 copy_bytes, skipped_copy_bytes;
     uint64 text_calls, text_hits, text_bypass, text_ns, text_allocated;
     Size cache_peak;
     ColumnStats col[MaxTupleAttributeNumber];
@@ -78,6 +81,7 @@ typedef struct
 
 static Metrics metrics;
 static bool enable_cache;
+static bool adaptive_admission;
 static bool cache_tuples;
 static uint64 next_identity = 1;
 static bool enable_writes;
@@ -88,6 +92,24 @@ static Size tuple_bytes;
 static int entries;
 static dlist_head lru;
 static dlist_head buckets[BUCKETS];
+
+/* Direct-mapped hints about recent access, including misses we did not
+ * cache. Never keep Datum or context pointers here. The byte clock measures
+ * the approximate cost of vectors accessed since the previous request.
+ * A collision can only influence admission, never establish a cache hit. */
+typedef struct
+{
+    uint64 position;
+    uint32 tag;
+} AdmissionHint;
+
+static struct
+{
+    AdmissionHint hints[256];
+    uint64 position;
+    uint32 pressure;
+    Oid role;
+} admission;
 
 static inline instr_time
 timer_start(void)
@@ -757,8 +779,15 @@ trim_cache(Size limit)
 }
 
 static void
+reset_admission(void)
+{
+    memset(&admission, 0, sizeof(admission));
+}
+
+static void
 clear_cache(void)
 {
+    reset_admission();
     metrics.invalidations += entries;
     trim_cache(0);
 }
@@ -804,8 +833,15 @@ assign_tuples(bool enabled, void *extra)
 }
 
 static void
+assign_admission(bool enabled, void *extra)
+{
+    reset_admission();
+}
+
+static void
 assign_budget(int kb, void *extra)
 {
+    reset_admission();
     drop_tuple_copies((Size) kb * 1024);
     trim_cache((Size) kb * 1024);
 }
@@ -825,6 +861,10 @@ sc_init_columns(void)
     DefineCustomBoolVariable("sensor_compress.enable_archive_cache",
                              "Cache decoded archive columns in this backend.", NULL,
                              &enable_cache, false, PGC_USERSET, 0, NULL, assign_cache, NULL);
+    DefineCustomBoolVariable("sensor_compress.enable_archive_cache_admission",
+                             "Limit cache insertions for scans larger than the session budget.",
+                             NULL, &adaptive_admission, true, PGC_USERSET, 0,
+                             NULL, assign_admission, NULL);
     DefineCustomBoolVariable("sensor_compress.enable_archive_tuple_cache",
                              "Reuse complete rows after exact column cache hits.", NULL,
                              &cache_tuples, true, PGC_USERSET, 0, NULL, assign_tuples, NULL);
@@ -850,6 +890,68 @@ bucket_for(bytea *packed, int att)
     return &buckets[(read32(VARDATA(packed) + 4) ^ att) % BUCKETS];
 }
 
+/* Observe both hits and full misses. A large sequential scan must not
+ * acquire a short reuse distance just because most insertions were skipped.
+ * Include the prospective packed copy on misses, exclude optional tuples. */
+static bool
+admit_vector(Vector *v, bytea *packed)
+{
+    Size limit = (Size) cache_kb * 1024;
+    Size charge;
+    uint32 tag, probe;
+    AdmissionHint *hint;
+    bool recent;
+
+    if (!adaptive_admission)
+        return true;
+    if (admission.role != v->role)
+    {
+        reset_admission();
+        admission.role = v->role;
+    }
+    charge = v->hit ? v->bytes - v->tuple_size : MemoryContextMemAllocated(v->context, false);
+    if (!v->hit)
+    {
+        /* No admission policy can make an oversized vector fit. Do not
+         * pollute the history or charge this as a policy skip. */
+        if (charge > limit)
+        {
+            ++metrics.bypasses;
+            ++metrics.oversize;
+            return false;
+        }
+        charge += VARSIZE(packed);
+    }
+    tag = hash_combine(hash_combine(v->rowtype, v->att), read32(VARDATA(packed) + 4));
+    hint = &admission.hints[hash_bytes_uint32(tag) % lengthof(admission.hints)];
+    admission.position += charge;
+    recent = hint->position && hint->tag == tag &&
+        admission.position - hint->position <= limit;
+    hint->position = admission.position;
+    hint->tag = tag;
+    if (v->hit || charge <= limit - used_bytes)
+        return true;
+    if (recent)
+    {
+        ++metrics.admission_reuses;
+        return true;
+    }
+    /* Sample one in 32 unfamiliar requests under pressure. If even the
+     * least recent vector had a verified hit, defer the first three probes
+     * of each four. Repeated requests can still re-enter immediately. */
+    probe = admission.pressure++;
+    if (probe % 32 == 0 && (!entries || !dlist_tail_element(Vector, recent, &lru)->hit ||
+                            (probe / 32) % 4 == 3))
+    {
+        ++metrics.admission_probes;
+        return true;
+    }
+    ++metrics.bypasses;
+    ++metrics.admission_skips;
+    metrics.skipped_copy_bytes += VARSIZE(packed);
+    return false;
+}
+
 static void
 retain(Vector *v)
 {
@@ -871,6 +973,8 @@ retain(Vector *v)
     used_bytes += v->bytes;
     tuple_bytes += v->tuple_size;
     metrics.cache_peak = Max(metrics.cache_peak, used_bytes);
+    if (!v->hit)
+        ++metrics.admissions;
     ++entries;
 }
 
@@ -979,6 +1083,59 @@ read_value(Form_pg_attribute a, StringInfo src, int *in_place)
     }
 }
 
+/* Full projections with no NULLs have a contiguous fixed-width payload.
+ * Check the exact length and presence bitmap once. Keep typmod rounding,
+ * sparse selections and nullable columns on the normal receive path. */
+static bool
+decode_dense(Form_pg_attribute a, Vector *v, StringInfo src)
+{
+    int n = v->nrows;
+    Oid type = a->atttypid;
+    bool timestamp = (type == TIMESTAMPOID || type == TIMESTAMPTZOID) && a->atttypmod < 0;
+    const char *data = src->data + src->cursor;
+
+    if (!(sc_integer_type(type) || timestamp || type == FLOAT4OID || type == FLOAT8OID) ||
+        src->len - src->cursor != n * a->attlen)
+        return false;
+    for (int i = 0; i < n / 8; ++i)
+        if ((unsigned char) src->data[i] != 0xff)
+            return false;
+    if (n % 8 && (unsigned char) src->data[n / 8] != (1 << (n % 8)) - 1)
+        return false;
+    memset(v->nulls, false, n * sizeof(bool));
+    if (a->attlen == 8)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            uint64 bits;
+            int64 value;
+
+            memcpy(&bits, data + i * 8, 8);
+            value = (int64) pg_ntoh64(bits);
+            if (timestamp && !TIMESTAMP_NOT_FINITE(value) && !IS_VALID_TIMESTAMP(value))
+                sc_corrupt();
+            v->values[i] = Int64GetDatum(value);
+        }
+    }
+    else if (a->attlen == 4)
+    {
+        for (int i = 0; i < n; ++i)
+            v->values[i] = Int32GetDatum((int32) read32(data + i * 4));
+    }
+    else
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            uint16 bits;
+
+            memcpy(&bits, data + i * 2, 2);
+            v->values[i] = Int16GetDatum((int16) pg_ntoh16(bits));
+        }
+    }
+    src->cursor = src->len;
+    return true;
+}
+
 static Vector *
 decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
               int att, int n, ColumnStats *stats, const int *rows, int kept,
@@ -1030,6 +1187,7 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
                 if (!equal)
                     continue;
                 v->hit = true;
+                (void) admit_vector(v, packed);
                 detach(v);
                 MemoryContextSetParent(v->context, CurrentMemoryContext);
                 timer_stop(start, &metrics.lookup_ns);
@@ -1077,14 +1235,13 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     v->compact = !predicate && kept < n;
     v->values = palloc0(sizeof(Datum) * (v->compact ? kept : n));
     v->nulls = palloc(sizeof(bool) * (v->compact ? kept : n));
-    if (cache)
+    if (kept == n && decode_dense(a, v, &src))
     {
-        if (next_identity)
-            v->identity = next_identity++;
-        v->packed = palloc(VARSIZE(packed));
-        memcpy(v->packed, packed, VARSIZE(packed));
+        stats->restored += n;
+        stats->dense += n;
+        next = n;
     }
-    for (int r = 0; r < n; ++r)
+    for (int r = next; r < n; ++r)
     {
         bool absent = !(src.data[r / 8] & (1 << (r % 8)));
         int pos = v->compact ? next : r;
@@ -1120,10 +1277,18 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     }
     if (src.cursor != src.len || next != kept)
         sc_corrupt();
-    MemoryContextSwitchTo(old);
     stats->in_place += in_place;
     if (!in_place)
         pfree(raw);
+    if (cache && admit_vector(v, packed))
+    {
+        if (next_identity)
+            v->identity = next_identity++;
+        v->packed = palloc(VARSIZE(packed));
+        memcpy(v->packed, packed, VARSIZE(packed));
+        metrics.copy_bytes += VARSIZE(packed);
+    }
+    MemoryContextSwitchTo(old);
     timer_stop(start, &metrics.restore_ns);
     return v;
 }
@@ -1686,6 +1851,9 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         ",\"cache_limit_bytes\":%zu,\"cache_peak_bytes\":%zu"
         ",\"vector_cache_bytes\":%zu,\"tuple_cache_bytes\":%zu"
         ",\"oversize_bypasses\":" UINT64_FORMAT ",\"parallel_bypasses\":" UINT64_FORMAT
+        ",\"cache_admissions\":" UINT64_FORMAT ",\"admission_skips\":" UINT64_FORMAT
+        ",\"admission_probes\":" UINT64_FORMAT ",\"admission_reuses\":" UINT64_FORMAT
+        ",\"cache_copy_bytes\":" UINT64_FORMAT ",\"skipped_copy_bytes\":" UINT64_FORMAT
         ",\"text_allocated_bytes\":" UINT64_FORMAT
         ",\"regexp_calls\":" UINT64_FORMAT
         ",\"regexp_hits\":" UINT64_FORMAT ",\"regexp_bypasses\":" UINT64_FORMAT
@@ -1706,7 +1874,10 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         metrics.reused, metrics.comparisons, metrics.tuple_hits, metrics.tuple_builds,
         metrics.tuple_bypasses, metrics.subset_hits,
         (Size) cache_kb * 1024, metrics.cache_peak, used_bytes - tuple_bytes, tuple_bytes,
-        metrics.oversize, metrics.parallel_bypasses, metrics.text_allocated,
+        metrics.oversize, metrics.parallel_bypasses,
+        metrics.admissions, metrics.admission_skips, metrics.admission_probes,
+        metrics.admission_reuses, metrics.copy_bytes, metrics.skipped_copy_bytes,
+        metrics.text_allocated,
         metrics.text_calls, metrics.text_hits, metrics.text_bypass,
         used_bytes, entries, metrics.text_ns, metrics.slice_ns, metrics.lookup_ns,
         metrics.compare_ns, metrics.size_ns, metrics.encode_ns,
@@ -1721,10 +1892,10 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         appendStringInfo(&json,
             "%s\"%d\":{\"requests\":" UINT64_FORMAT ",\"packed\":" UINT64_FORMAT
             ",\"decoded\":" UINT64_FORMAT ",\"raw\":" UINT64_FORMAT
-            ",\"restored\":" UINT64_FORMAT ",\"in_place\":" UINT64_FORMAT
+            ",\"restored\":" UINT64_FORMAT ",\"in_place\":" UINT64_FORMAT ",\"dense\":" UINT64_FORMAT
             ",\"last_offset\":%d,\"last_length\":%d}",
             first ? "" : ",", i + 1, c->requests, c->packed, c->decoded, c->raw,
-            c->restored, c->in_place, c->last_offset, c->last_length);
+            c->restored, c->in_place, c->dense, c->last_offset, c->last_length);
         first = false;
     }
     appendStringInfoString(&json, "}}");
