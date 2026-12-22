@@ -2,6 +2,11 @@ name: ClickBench
 
 on:
   workflow_dispatch:
+    inputs:
+      soak:
+        description: Run the continuous two-hour, four-session cache check instead of 43 queries
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,9 +17,9 @@ concurrency:
 
 jobs:
   sample:
-    name: PostgreSQL 18 · 100k rows · 43 queries
+    name: PostgreSQL 18 · 100k rows · ${{ inputs.soak && '2h cache check' || '43 queries' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.soak && 160 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,7 +30,9 @@ jobs:
           mkdir "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/clickbench"
           cd "$RUNNER_TEMP/inputs"
           python3 -B "$GITHUB_WORKSPACE/benchmarks/clickbench/sample.py" --prepare
-      - name: Build the package and compare PostgreSQL and both archive policies
+      - name: Build the package and run the selected ClickBench check
+        env:
+          SOAK: ${{ inputs.soak }}
         run: |
           set -euo pipefail
           version=$(awk -F"'" '/^default_version *=/ {print $2}' sensor_compress.control)
@@ -34,18 +41,28 @@ jobs:
             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
             --mount "type=bind,source=$RUNNER_TEMP/inputs,target=/inputs,readonly" \
             --mount "type=bind,source=$RUNNER_TEMP/clickbench,target=/reports" \
-            -e EXT_VERSION="$version" \
+            -e EXT_VERSION="$version" -e SOAK \
             postgres:18-trixie bash -euo pipefail -c '
               bash /src/ci/pg18.sh --build-only
               install -d -o postgres -g postgres /tmp/clickbench
               cd /tmp/clickbench
               install -m 644 /inputs/create.sql /inputs/queries.sql /inputs/hits.tsv .
+              if [[ "$SOAK" == true ]]; then
+                install -d -o postgres -g postgres /reports/rotation
+                runuser -u postgres -- python3 -B /tmp/build/benchmarks/clickbench/soak.py \
+                  --candidate-version "$EXT_VERSION" --seconds 7200 --interval 2 \
+                  --require-continuous --output /reports/rotation/soak.json
+                cd /reports
+                sha256sum rotation/soak.json > SHA256SUMS
+                exit 0
+              fi
               runuser -u postgres -- python3 -B /tmp/build/benchmarks/clickbench/sample.py \
                 --suite clickbench --rounds 9 --serial --include-on-demand --profile-scans --candidate-version "$EXT_VERSION" \
                 --output sample.json
               install -m 644 sample.json /reports/sample.json
             '
       - name: Verify results and show query medians
+        if: ${{ !inputs.soak }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/clickbench"

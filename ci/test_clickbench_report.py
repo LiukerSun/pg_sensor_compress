@@ -19,7 +19,7 @@ def archived():
 
 class ClickBenchReportTest(unittest.TestCase):
     def test_published_tables(self):
-        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5"):
+        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6"):
             with self.subTest(version=version):
                 folder = ROOT / "docs" / version / "benchmarks"
                 raw = (folder / "click.json.gz").read_bytes()
@@ -55,6 +55,11 @@ class ClickBenchReportTest(unittest.TestCase):
             if row.startswith("| Q") or row.startswith("| **Sum"):
                 self.assertIn(row.replace("Sum of medians", "合计"), report)
         return raw, versions
+
+    def test_archive_windows(self):
+        for demand in (False, True):
+            _, run = self.check_version_comparison("1.8.5", "1.8.6", on_demand=demand)
+            self.assertEqual(run["previous"]["block_digest"], run["archive"]["block_digest"])
 
     def test_dense_decoding(self):
         raw, default = self.check_version_comparison("1.8.4", "1.8.5")
@@ -243,8 +248,13 @@ class ClickBenchReportTest(unittest.TestCase):
     def test_only_manual_performance(self):
         workflows = ROOT / ".github/workflows"
         click = (workflows / "clickbench.yml").read_text(encoding="utf8")
-        self.assertEqual(click.split("\non:\n", 1)[1].split("\n\n", 1)[0].strip(),
-                         "workflow_dispatch:")
+        triggers = click.split("\non:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertEqual([line for line in triggers if not line.startswith("    ")],
+                         ["  workflow_dispatch:"])
+        self.assertIn("      soak:", triggers)
+        self.assertIn("        default: false", triggers)
+        self.assertIn("--seconds 7200 --interval 2", click)
+        self.assertIn("--require-continuous", click)
         self.assertIn("--suite clickbench --rounds 9 --serial", click)
         self.assertIn("--include-on-demand", click)
         self.assertIn("--profile-scans", click)

@@ -1,14 +1,16 @@
 # ClickBench 复现手册
 
-[1.8.5 实测](../../docs/1.8.5/benchmarks/README.md) · [1.8.4 实测](../../docs/1.8.4/benchmarks/README.md) · [1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
+[1.8.6 实测](../../docs/1.8.6/benchmarks/README.md) · [1.8.5 实测](../../docs/1.8.5/benchmarks/README.md) · [1.8.4 实测](../../docs/1.8.4/benchmarks/README.md) · [1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
 ## GitHub Actions 手动运行
 
 [ClickBench 工作流](../../.github/workflows/clickbench.yml)进入默认分支后，打开 **Actions → ClickBench → Run workflow**，选择待测分支。普通 PR、推送和发版不会启动基准。工作流只需要仓库读取权限，在 GitHub 托管的 Linux 运行器上创建临时 PostgreSQL 18 容器。无需云服务器、数据库密码或业务快照。
 
-每次用待测提交生成并安装 Debian 包，核对固定输入的 SHA-256。取 10 万行、105 列样本，执行全部 43 条查询。每组保持独立会话，关闭并行，先预热一次，再交错计时九轮。工作流比较原生 PG、关闭统计读取、默认预计算和按需计算。关闭和开启统计读取的两组共用一份预计算归档。按需组使用独立数据库，归档时不生成列统计，查询优化保持开启。Q31 的 LIMIT 边界存在并列，额外核对全部有序分组。
+每次用待测提交生成并安装 Debian 包，核对固定输入的 SHA-256。默认不勾选 soak。取 10 万行、105 列样本，执行全部 43 条查询。每组保持独立会话，关闭并行，先预热一次，再交错计时九轮。工作流比较原生 PG、关闭统计读取、默认预计算和按需计算。关闭和开启统计读取的两组共用一份预计算归档。按需组使用独立数据库，归档时不生成列统计，查询优化保持开启。Q31 的 LIMIT 边界存在并列，额外核对全部有序分组。
 
-运行摘要列出各查询耗时中位数、各组中位数之和及存储节省比例。下载 `clickbench-*` 产物获取 `sample.json`、`report.md` 和 `SHA256SUMS`，保留 14 天。样本用于开发对比，不提交官方排行榜。共享运行器速度有波动，结果不作为发版门槛。
+勾选 **soak** 只执行四连接连续两小时验证。它要求每轮起点间隔小于 4 秒，检查点累计时钟偏差不超过 2 秒，成功后在产物中保存 rotation/soak.json 和 SHA256SUMS。退出码非零或只有中断检查点时不计为通过。该项独立于普通 43 条查询，运行上限为 160 分钟。
+
+默认运行摘要列出各查询耗时中位数、各组中位数之和及存储节省比例。下载 `clickbench-*` 产物获取 `sample.json`、`report.md` 和 `SHA256SUMS`，保留 14 天。样本用于开发对比，不提交官方排行榜。共享运行器速度有波动，结果不作为发版门槛。
 
 下载并解压后，可在同一提交的仓库根目录只复算报告。将 `sample.json` 路径替换为下载位置。
 
@@ -27,7 +29,7 @@ cd "$work"
 sample="$src/benchmarks/clickbench/sample.py"
 python3 "$sample" --prepare
 python3 "$sample" --suite clickbench --rounds 9 --serial --include-on-demand --profile-scans \
-    --candidate-version 1.8.5 --output sample.json
+    --candidate-version 1.8.6 --output sample.json
 ```
 
 脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。
@@ -98,6 +100,19 @@ python3 "$sample" --compare "$work/baseline" --candidate-dir "$work/candidate" \
 第一轮保留默认预计算。第二轮的 `--compare-on-demand` 要求 `--compare` 和 `--profile-scans`，两版均按需计算，确认两侧未存储列统计且压缩块摘要相同。两轮都记录各自的原生 PG 基线。四组统计策略对照另用上面的 `--include-on-demand` 命令，复现 1.8.5 本地报告时加 `--candidate-dir "$work/candidate"`。每轮都用独立输出文件。
 
 脚本只在创建扩展的连接设置 `extension_control_path`。记录实际 `extversion` 和 C 函数的 `probin`，并校验独立目录中的模块绝对路径和 SHA-256。可对同一 SQL 版本的不同模块做比较。仅在候选构建使用旧式行数组载荷时加 `--profile-decoder`，单独预热并测量解压字节、还原数组、逐行计数三条累计耗时，结果在 `decoder_ms`。
+
+### 复现 1.8.6 对照
+
+使用上面的构建函数，在固定输入目录执行。候选使用 1.8.6 源码，旧版和候选必须分开构建。两小时证据来自 1.8.5 的独立 Linux 运行器。以下最后一条使用相同的 1.8.5 版本和严格的连续性条件。
+
+```bash
+build_archive_module v1.8.5 "$work/base185"
+build_archive_module HEAD "$work/build186"
+python3 -B "$sample" --candidate-dir "$work/build186" --candidate-version 1.8.6 --suite clickbench --rounds 9 --serial --profile-scans --include-on-demand --output click.json
+python3 -B "$sample" --candidate-dir "$work/build186" --candidate-version 1.8.6 --suite clickbench --rounds 9 --serial --profile-scans --compare "$work/base185" --baseline-version 1.8.5 --output compare.json
+python3 -B "$sample" --candidate-dir "$work/build186" --candidate-version 1.8.6 --suite clickbench --rounds 9 --serial --profile-scans --compare "$work/base185" --baseline-version 1.8.5 --compare-on-demand --output demand.json
+python3 -B "$src/benchmarks/clickbench/soak.py" --candidate-dir "$work/base185" --candidate-version 1.8.5 --seconds 7200 --interval 2 --require-continuous --output soak.json
+```
 
 ### ClickBench 资源检查
 

@@ -125,7 +125,7 @@ def verify_text_expressions(data):
                   and set(m["columns"]) == ({"15"} if number == 29 else {"7", "14"}),
                   f"Q{number} invalid {mode} input")
             version = data["archive" if mode == "on" else mode]["version"]
-            active = number == 29 and version in ("1.8.4", "1.8.5")
+            active = number == 29 and version in ("1.8.4", "1.8.5", "1.8.6")
             plan = plans[mode].get("Plan", {})
             check(plan.get("Actual Rows") == 0 and any(
                 node.get("Node Type") == "Aggregate" and "count(*)" in node.get("Filter", "")
@@ -161,7 +161,7 @@ def verify_scans(data):
                   f"Q{number} invalid {mode} scan counters")
             if mode == "previous":
                 continue
-            if data["archive"]["version"] == "1.8.5":
+            if data["archive"]["version"] in ("1.8.5", "1.8.6"):
                 check(not any(m.get(k, -1) for k in ("cache_copy_bytes", "cache_admissions",
                       "admission_skips", "admission_probes", "admission_reuses", "skipped_copy_bytes")),
                       f"Q{number} cache used during uncached replay")
@@ -288,11 +288,11 @@ def render(data, commit):
     check(not compare_demand or scans, "Missing on-demand diagnostic replay")
     if scans:
         verify_scans(data)
-    profiled = scans and (data["archive"]["version"] in ("1.8.2", "1.8.3", "1.8.4", "1.8.5") or plans)
-    shifted = profiled and data["archive"]["version"] in ("1.8.3", "1.8.4", "1.8.5")
+    profiled = scans and (data["archive"]["version"] in ("1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6") or plans)
+    shifted = profiled and data["archive"]["version"] in ("1.8.3", "1.8.4", "1.8.5", "1.8.6")
     if shifted:
         verify_integer_filters(data)
-        if data["archive"]["version"] in ("1.8.4", "1.8.5"):
+        if data["archive"]["version"] in ("1.8.4", "1.8.5", "1.8.6"):
             verify_text_expressions(data)
     totals = {arm: 0.0 for arm in arms}
     lines = []

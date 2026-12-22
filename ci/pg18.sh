@@ -54,6 +54,7 @@ runuser -u postgres -- make PG_CONFIG="$PG_CONFIG" with_llvm=no \
     exit 1
 }
 runuser -u postgres -- python3 -B ci/archive_roundtrip.py
+runuser -u postgres -- python3 -B ci/lifecycle.py
 runuser -u postgres -- createdb baseline
 runuser -u postgres -- createdb realtime
 runuser -u postgres -- psql -Xw -v ON_ERROR_STOP=1 -d realtime \

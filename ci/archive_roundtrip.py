@@ -41,6 +41,8 @@ def check(source, restored, directory):
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.4';
         ALTER EXTENSION sensor_compress UPDATE TO '1.8.5';
+        ALTER EXTENSION sensor_compress UPDATE TO '1.8.6';
+        CALL sensor_compress.configure_archive_seconds('events','ts',900,10,'s');
         """)
     digest = "SELECT md5(record_send(t)) FROM events_all AS t ORDER BY 1;"
     expected = sample.psql(source, digest.replace("events_all", "expected"))
@@ -52,7 +54,9 @@ def check(source, restored, directory):
         subprocess.run(["pg_restore", "-w", "-1", "-e", "-d", restored, backup], check=True, env=env)
     if sample.psql(restored, digest) != expected:
         raise ValueError("Mixed-format archive changed after pg_restore")
-    if sample.psql(restored, "SELECT on_demand_stats FROM events_sc_config;").strip() != b"t":
+    if sample.psql(restored, """SELECT on_demand_stats AND hot_seconds=900 AND hot_days IS NULL
+                              AND group_by_device AND device_column='device'
+                              FROM events_sc_config;""").strip() != b"t":
         raise ValueError("Archive policy changed after pg_restore")
     filtered = "SELECT ts,amount,r FROM events_all WHERE device=1 AND ts>=0 ORDER BY ts;"
     first = sample.psql(source, filtered.replace("events_all", "expected"))

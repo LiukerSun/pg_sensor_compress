@@ -2,7 +2,7 @@
 
 PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的日志和事件表。应用照常用 `INSERT` 写入，近期明细和压缩后的历史数据都留在同一个数据库。
 
-[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [1.8.5 配置与升级](docs/1.8.5/README.md) · [历史文档](#历史文档)
+[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [1.8.6 配置与升级](docs/1.8.6/README.md) · [历史文档](#历史文档)
 
 ## 工作原理
 
@@ -22,6 +22,8 @@ PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的
 
 1.8.4 可在分组时[复用重复文本的正则替换结果](docs/1.8.4/README.md#分组文本)。可以分别限制归档扫描申请的工作进程数和单连接缓存，并查看向量、元组及峰值占用。1.8.5 支持[在缓存接近预算时减少低复用列的写入](docs/1.8.5/README.md#缓存准入)，也加快了无空值的定宽列读取。
 
+1.8.6 支持[按秒设置普通表热窗口](docs/1.8.6/README.md#普通表的热窗口)，可查看最老过期数据。独立的[波形示例](examples/bridge_archive/README.md)支持按秒暂存、整包转存、跨冷热回放、外部调度和按项目预览到期历史。删除默认关闭。
+
 ## 快速开始
 
 以下命令在仓库根目录执行，适用于已安装 PostgreSQL 18 的 Debian 系系统。也可以[用 Docker 试用](docs/1.4/guide.md#docker-试用)。
@@ -33,7 +35,7 @@ make PG_CONFIG="$PG_CONFIG" with_llvm=no
 sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```
 
-连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[查看升级步骤](docs/1.8.5/README.md#安装和升级)。
+连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[查看升级步骤](docs/1.8.6/README.md#安装和升级)。
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS sensor_compress;
@@ -61,18 +63,18 @@ ROLLBACK;
 
 当前只运行 [ClickBench](benchmarks/clickbench/README.md#github-actions-手动运行) 性能基准。PR 和发版流程会构建安装包并验证数据正确性。基准可在本机或 GitHub 托管运行器上手动执行，无需业务服务器。
 
-**1.8.5 本地实测** · PostgreSQL 18.7，Linux arm64，固定 ClickBench 单日样本 10 万行、105 列。关闭并行和解码缓存，每条查询预热一次后交错计时九轮。
+**1.8.6 本地实测** · PostgreSQL 18.7，Linux arm64，固定 ClickBench 单日样本 10 万行、105 列。关闭并行和解码缓存，每条查询预热一次后交错计时九轮。
 
-| 同轮版本对照 | 1.8.4 | 1.8.5 | 合计耗时降低 |
+| 同轮版本对照 | 1.8.5 | 1.8.6 | 合计耗时降低 |
 | --- | ---: | ---: | ---: |
-| 默认预计算，43 条中位数之和 | 640.606 ms | 634.462 ms | **0.96%** |
-| 按需计算，43 条中位数之和 | 646.372 ms | 636.801 ms | **1.48%** |
+| 默认预计算，43 条中位数之和 | 636.459 ms | 635.508 ms | 0.15% |
+| 按需计算，43 条中位数之和 | 638.181 ms | 635.790 ms | 0.37% |
 
-另一次四组对照中，默认和按需合计为 665.357 和 670.407 ms，相对原生表节省 **91.44%** 和 **91.52%** 空间。默认组的 Q19 在版本对照中为 39.017 ms，四组对照中为 44.265 ms。
+两版差异很小。独立四组对照中，默认和按需合计为 634.221 和 636.280 ms，分别节省 **91.44%** 和 **91.52%** 空间。波形示例单独验证功能，不用 ClickBench 推算波形处理能力。
 
-启用会话缓存后，16 个连接中预算为 1 和 8 MiB 的两组共淘汰 56 次，1.8.4 同轮为 2,004 次。16 个连接的查询 P99 从 88.333 升至 103.923 ms。缓存仍默认关闭，建议先按实际并发和查询组合复测。
+1.8.5 的会话缓存另在独立 Linux 环境完成连续两小时验证。四个连接共核对 72,020 次查询，保留量均在各自预算内。缓存仍默认关闭，启用前建议按实际并发和查询组合复测尾延迟。
 
-[1.8.5 逐条耗时、缓存和并发写入](docs/1.8.5/benchmarks/README.md) · [1.8.4 逐条耗时、分组文本和资源占用](docs/1.8.4/benchmarks/README.md) · [1.8.3 逐条耗时、同列求和与整数过滤](docs/1.8.3/benchmarks/README.md) · [1.8.2 逐条耗时、聚合计数与内存](docs/1.8.2/benchmarks/README.md) · [1.8.1 逐条耗时、读取计数与统计策略](docs/1.8.1/benchmarks/README.md) · [1.8.0 逐条耗时、解码计数与统计策略](docs/1.8.0/benchmarks/README.md) · [1.7.0 查询、归档与内存实测](docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](docs/1.6.1/benchmarks/README.md) · [历史业务测试](docs/1.6.1/history/business.md) · [历史服务器报告](docs/1.6.1/history/README.md)
+[1.8.6 逐条耗时与两小时验证](docs/1.8.6/benchmarks/README.md) · [1.8.5 逐条耗时、缓存和并发写入](docs/1.8.5/benchmarks/README.md) · [1.8.4 逐条耗时、分组文本和资源占用](docs/1.8.4/benchmarks/README.md) · [1.8.3 逐条耗时、同列求和与整数过滤](docs/1.8.3/benchmarks/README.md) · [1.8.2 逐条耗时、聚合计数与内存](docs/1.8.2/benchmarks/README.md) · [1.8.1 逐条耗时、读取计数与统计策略](docs/1.8.1/benchmarks/README.md) · [1.8.0 逐条耗时、解码计数与统计策略](docs/1.8.0/benchmarks/README.md) · [1.7.0 查询、归档与内存实测](docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](docs/1.6.1/benchmarks/README.md) · [历史业务测试](docs/1.6.1/history/business.md) · [历史服务器报告](docs/1.6.1/history/README.md)
 
 ## 使用限制
 
@@ -82,6 +84,7 @@ ROLLBACK;
 
 ## 历史文档
 
+- [1.8.5 文档](docs/1.8.5/README.md)
 - [1.8.4 文档](docs/1.8.4/README.md)
 - [1.8.3 文档](docs/1.8.3/README.md)
 - [1.8.2 文档](docs/1.8.2/README.md)
