@@ -32,6 +32,25 @@ class SampleTest(unittest.TestCase):
                 sample.prepare()
             self.assertEqual(list(Path(temp).iterdir()), [])
 
+    def test_group_limit_members(self):
+        sessions = {"plain": Mock(), "on": Mock()}
+        lines = [f"{k},2,1,0,12.0\n" for k in range(12)]
+        for c in sessions.values():
+            c.execute.return_value = "".join(lines).encode()
+        query = {"stable": True, "limited_output": {"plain": "".join(lines[:10]),
+                                                     "on": "".join(lines[2:])}}
+        sql = "SELECT a FROM hits ORDER BY c DESC LIMIT 10;"
+        with patch.object(sample, "ROWS", 12):
+            sample.verify_group_limit(query, sessions, sql)
+            self.assertEqual(query["limited_ranks"]["on"], list(range(2, 12)))
+            for invalid in (lines[:9], lines[:9] + lines[:1], lines[:9] + ["99,2,1,0,12.0\n"]):
+                query["limited_output"]["on"] = "".join(invalid)
+                with self.assertRaisesRegex(ValueError, "LIMIT members"):
+                    sample.verify_group_limit(query, sessions, sql)
+            sessions["on"].execute.return_value = "".join(lines[:-1]).encode()
+            with self.assertRaisesRegex(ValueError, "grouped values"):
+                sample.verify_group_limit(query, sessions, sql)
+
     def test_arguments(self):
         self.assertEqual(sample.arguments([]).rounds, 9)
         self.assertTrue(sample.arguments(["--include-on-demand"]).include_on_demand)

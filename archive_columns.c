@@ -16,7 +16,9 @@
 #include "libpq/pqformat.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "port/pg_bitutils.h"
 #include "port/pg_crc32c.h"
+#include "port/simd.h"
 #include "portability/instr_time.h"
 #include "utils/acl.h"
 #include "utils/array.h"
@@ -24,6 +26,7 @@
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
+#include "utils/json.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
@@ -34,6 +37,8 @@
 PG_FUNCTION_INFO_V1(sc_columnar_supported);
 PG_FUNCTION_INFO_V1(sc_binary_size);
 PG_FUNCTION_INFO_V1(sc_column_encode);
+PG_FUNCTION_INFO_V1(sc_verify_columns);
+PG_FUNCTION_INFO_V1(sc_integer_stats);
 PG_FUNCTION_INFO_V1(sc_archive_rows);
 PG_FUNCTION_INFO_V1(sc_archive_project);
 PG_FUNCTION_INFO_V1(sc_archive_aggregate_rows);
@@ -42,6 +47,7 @@ PG_FUNCTION_INFO_V1(sc_archive_key);
 PG_FUNCTION_INFO_V1(sc_archive_metrics);
 PG_FUNCTION_INFO_V1(sc_archive_cache_clear);
 PG_FUNCTION_INFO_V1(sc_archive_regexp_replace);
+PG_FUNCTION_INFO_V1(sc_archive_length);
 
 #define PREFIX 16              /* magic, directory CRC, rows, columns */
 #define ENTRY 16               /* wire type, typmod, raw and packed sizes */
@@ -65,6 +71,8 @@ typedef struct
 typedef struct
 {
     uint64 trials, saved, fast_rows, dense_text;
+    uint64 single_rows, literal_rows, literal_reuses, verified_rows, stats_rows;
+    uint64 verify_ns, stats_ns;
     uint64 blocks, headers, legacy, full, placeholders, external;
     uint64 filtered, scanned, selected, empty, skipped, filter_columns, filter_ns;
     uint64 projected, emitted, output_columns, summarized, aggregate_ns;
@@ -88,6 +96,7 @@ static bool cache_tuples;
 static uint64 next_identity = 1;
 static bool enable_writes;
 static bool fast_output;
+static bool literal_like;
 static int compression;
 static const struct config_enum_entry compression_options[] = {
     {"balanced", SC_BALANCED, false},
@@ -606,40 +615,177 @@ order_filters(RowFilter *filters, int nf, int *order, bool *filtering)
     return count;
 }
 
-/* The planner accepts deterministic collations only. Their text equality
- * is bytewise and LIKE uses the server's multibyte matcher. For a dangling
- * escape leave evaluation (including any error) to the original WHERE. */
+/* On valid UTF8 each non-continuation byte starts exactly one character.
+ * Count characters, including combining characters, just like length(text).
+ * No unaligned word access or read past the last byte of a short varlena. */
+Datum
+sc_archive_length(PG_FUNCTION_ARGS)
+{
+    text *value = PG_GETARG_TEXT_PP(0);
+    const uint8 *p = (const uint8 *) VARDATA_ANY(value);
+    int n = VARSIZE_ANY_EXHDR(value);
+    int chars = n;
+
+    if (GetDatabaseEncoding() != PG_UTF8)
+        chars = pg_mbstrlen_with_len((const char *) p, n);
+    else
+    {
+#ifndef USE_NO_SIMD
+        while (n >= (int) sizeof(Vector8))
+        {
+            Vector8 v;
+
+            vector8_load(&v, p);
+            if (vector8_is_highbit_set(v))
+            {
+                Vector8 cont = vector8_eq(v & vector8_broadcast(0xc0), vector8_broadcast(0x80));
+
+                chars -= pg_popcount32(vector8_highbit_mask(cont));
+            }
+            p += sizeof(Vector8);
+            n -= sizeof(Vector8);
+        }
+#endif
+        for (int i = 0; i < n; ++i)
+            chars -= (p[i] & 0xc0) == 0x80;
+    }
+    PG_FREE_IF_COPY(value, 0);
+    PG_RETURN_INT32(chars);
+}
+
+/* The planner accepts only deterministic collations. UTF8 continuation
+ * bytes cannot start a valid UTF8 literal. Restrict the fast search to
+ * short literals so repeated partial matches have bounded cost. */
+typedef struct
+{
+    const char *bytes;
+    int len;
+    bool leading, trailing;
+} LikeLiteral;
+
+static bool
+parse_literal(LikeLiteral *lit, const char *p, int len)
+{
+    if (!literal_like || GetDatabaseEncoding() != PG_UTF8)
+        return false;
+    lit->leading = len && *p == '%';
+    while (len && *p == '%')
+        ++p, --len;
+    lit->trailing = len ? p[len-1] == '%' : lit->leading;
+    while (len && p[len-1] == '%')
+        --len;
+    lit->bytes = p;
+    lit->len = len;
+    return len <= 64 && !memchr(p, '_', len) && !memchr(p, '\\', len) && !memchr(p, '%', len);
+}
+
+static inline bool
+match_literal(const LikeLiteral *lit, const char *s, int n)
+{
+    int len = lit->len;
+    const char *p = lit->bytes;
+    int left = n - len + 1;
+
+    if (left <= 0)
+        return false;
+    if (!lit->leading)
+        return (lit->trailing || n == len) && !memcmp(s, p, len);
+    if (!lit->trailing)
+        return !memcmp(s + n - len, p, len);
+    if (!len)
+        return true;
+    if (len == 1)
+        return memchr(s, *p, n) != NULL;
+#ifndef USE_NO_SIMD
+    /* Both loads stay within the current string, even at the final
+     * candidate. A hit is only a hint, always verify the full literal. */
+    while (left >= (int) sizeof(Vector8))
+    {
+        Vector8 first, last;
+
+        vector8_load(&first, (const uint8 *) s);
+        vector8_load(&last, (const uint8 *) (s + len - 1));
+        if (vector8_is_highbit_set(vector8_eq(first, vector8_broadcast(p[0])) &
+                                   vector8_eq(last, vector8_broadcast(p[len-1]))))
+        {
+            for (int j = 0; j < (int) sizeof(Vector8); ++j)
+                if (s[j] == *p && !memcmp(s+j, p, len))
+                    return true;
+        }
+        s += sizeof(Vector8);
+        left -= sizeof(Vector8);
+    }
+#endif
+    while (left > 0)
+    {
+        const char *hit = memchr(s, *p, left);
+
+        if (!hit)
+            break;
+        if (!memcmp(hit, p, len))
+            return true;
+        left -= (hit - s) + 1;
+        s = hit + 1;
+    }
+    return false;
+}
+
 static int
 select_text(Vector *v, const RowFilter *f, int *rows, int count)
 {
     int kept = 0;
     int len;
+    LikeLiteral lit;
+    bool literal;
+    const char *prev = NULL;
+    int prevlen = -1;
+    bool previous = false;
 
     if (f->isnull)
         return 0;
     len = VARSIZE_ANY_EXHDR(f->pattern);
+    /* A dangling escape can raise an error. Defer to the original WHERE. */
     if (f->strategy != SC_TEXT_NE && len && VARDATA_ANY(f->pattern)[len-1] == '\\')
         return count;
+    literal = f->strategy != SC_TEXT_NE && parse_literal(&lit, VARDATA_ANY(f->pattern), len);
     for (int i = 0; i < count; ++i)
     {
         int r = rows[i];
         bool match;
+        text *value;
 
         if ((i & 1023) == 0)
             CHECK_FOR_INTERRUPTS();
         if (v->nulls[r])
             continue;
+        value = (text *) DatumGetPointer(v->values[r]);
         if (f->strategy == SC_TEXT_NE)
-        {
-            text *value = (text *) DatumGetPointer(v->values[r]);
-
             match = VARSIZE_ANY_EXHDR(value) != len ||
                 (len && memcmp(VARDATA_ANY(value), VARDATA_ANY(f->pattern), len) != 0);
-        }
         else
         {
-            match = DatumGetBool(DirectFunctionCall2Coll(textlike, C_COLLATION_OID,
-                                 v->values[r], PointerGetDatum(f->pattern)));
+            if (literal)
+            {
+                int n = VARSIZE_ANY_EXHDR(value);
+                const char *s = VARDATA_ANY(value);
+
+                ++metrics.literal_rows;
+                if (prevlen == n && !memcmp(s, prev, n))
+                {
+                    ++metrics.literal_reuses;
+                    match = previous;
+                }
+                else
+                {
+                    match = match_literal(&lit, s, n);
+                    prev = s;
+                    prevlen = n;
+                    previous = match;
+                }
+            }
+            else
+                match = DatumGetBool(DirectFunctionCall2Coll(textlike, C_COLLATION_OID,
+                                     v->values[r], PointerGetDatum(f->pattern)));
             if (f->strategy == SC_TEXT_NOT_LIKE)
                 match = !match;
         }
@@ -1031,6 +1177,9 @@ sc_init_columns(void)
     DefineCustomBoolVariable("sensor_compress.enable_archive_fast_output",
                              "Use fixed offsets for eligible dense archive projections.", NULL,
                              &fast_output, true, PGC_USERSET, 0, NULL, NULL, NULL);
+    DefineCustomBoolVariable("sensor_compress.enable_archive_literal_like",
+                             "Match simple UTF8 LIKE patterns directly on archive text.", NULL,
+                             &literal_like, true, PGC_USERSET, 0, NULL, NULL, NULL);
     DefineCustomBoolVariable("sensor_compress.enable_archive_timing",
                              "Collect binary codec phase timings for this backend.", NULL,
                              &enable_timing, false, PGC_USERSET, 0, NULL, NULL, NULL);
@@ -1347,7 +1496,7 @@ decode_dense(Form_pg_attribute a, Vector *v, StringInfo src)
 static Vector *
 decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
               int att, int n, ColumnStats *stats, const int *rows, int kept,
-              bool predicate)
+              bool predicate, bool verifying)
 {
     MemoryContext context, old;
     Vector *v;
@@ -1357,7 +1506,7 @@ decode_vector(bytea *packed, int rawlen, Oid rowtype, Form_pg_attribute a,
     int next = 0;
     bool reuse_text = kept == n && sc_text_type(a->atttypid);
     int in_place = 0;
-    bool cache = enable_cache && cache_kb > 0;
+    bool cache = !verifying && enable_cache && cache_kb > 0;
 
     if (cache && (IsParallelWorker() || IsInParallelMode()))
     {
@@ -1546,6 +1695,99 @@ add_integer(IntegerTotal *t, int64 value)
     }
     else
         t->sum = sum;
+}
+
+/* Exact integer statistics for the common case with no float/numeric
+ * columns. Return SQL NULL for the existing general-purpose SQL path.
+ * This produces the same [count,min,max,sum] JSONB, including empty sums. */
+Datum
+sc_integer_stats(PG_FUNCTION_ARGS)
+{
+    instr_time start = timer_start();
+    ArrayType *items = PG_GETARG_ARRAYTYPE_P(0);
+    Oid type = ARR_ELEMTYPE(items);
+    int n = ArrayGetNItems(ARR_NDIM(items), ARR_DIMS(items));
+    TupleDesc desc;
+    IntegerTotal *totals;
+    int64 *lo, *hi;
+    int *atts;
+    int count = 0;
+    Datum *rows;
+    bool *missing;
+    StringInfoData buf;
+
+    if (!OidIsValid(get_typ_typrelid(type)) || n < 1 || n > MAX_ROWS)
+        PG_RETURN_NULL();
+    desc = lookup_rowtype_tupdesc(type, -1);
+    if (!supported(desc) || (Size) n * desc->natts > MAX_BYTES)
+    {
+        ReleaseTupleDesc(desc);
+        PG_RETURN_NULL();
+    }
+    atts = palloc(sizeof(int) * desc->natts);
+    for (int i = 0; i < desc->natts; ++i)
+    {
+        Oid oid = TupleDescAttr(desc, i)->atttypid;
+
+        if (oid == NUMERICOID || oid == FLOAT4OID || oid == FLOAT8OID)
+        {
+            ReleaseTupleDesc(desc);
+            PG_RETURN_NULL();
+        }
+        if (sc_integer_type(oid))
+            atts[count++] = i;
+    }
+    totals = palloc0(sizeof(IntegerTotal) * count);
+    lo = palloc(sizeof(int64) * count);
+    hi = palloc(sizeof(int64) * count);
+    deconstruct_array(items, type, -1, false, TYPALIGN_DOUBLE, &rows, &missing, &n);
+    for (int r = 0; r < n && count; ++r)
+    {
+        Datum values[MaxTupleAttributeNumber];
+        bool nulls[MaxTupleAttributeNumber];
+
+        CHECK_FOR_INTERRUPTS();
+        if (missing[r])
+            continue;
+        deform(rows[r], desc, values, nulls);
+        for (int j = 0; j < count; ++j)
+        {
+            int att = atts[j];
+            int64 x;
+
+            if (nulls[att])
+                continue;
+            x = ordered_value(TupleDescAttr(desc, att)->atttypid, values[att]);
+            if (!totals[j].count || x < lo[j])
+                lo[j] = x;
+            if (!totals[j].count || x > hi[j])
+                hi[j] = x;
+            add_integer(&totals[j], x);
+        }
+    }
+    initStringInfo(&buf);
+    appendStringInfoChar(&buf, '{');
+    for (int j = 0; j < count; ++j)
+    {
+        if (j)
+            appendStringInfoChar(&buf, ',');
+        escape_json(&buf, NameStr(TupleDescAttr(desc, atts[j])->attname));
+        if (!totals[j].count)
+            appendStringInfoString(&buf, ":[0,null,null,null]");
+        else
+        {
+            char *sum = DatumGetCString(DirectFunctionCall1(numeric_out,
+                                        NumericGetDatum(exact_sum(&totals[j]))));
+
+            appendStringInfo(&buf, ":[%d,\"" INT64_FORMAT "\",\"" INT64_FORMAT "\",\"%s\"]",
+                             totals[j].count, lo[j], hi[j], sum);
+        }
+    }
+    appendStringInfoChar(&buf, '}');
+    ReleaseTupleDesc(desc);
+    metrics.stats_rows += n;
+    timer_stop(start, &metrics.stats_ns);
+    return DirectFunctionCall1(jsonb_in, CStringGetDatum(buf.data));
 }
 
 static void
@@ -1747,6 +1989,25 @@ emit_dense(ReturnSetInfo *rs, Vector **vectors, int count, int n, int kept, cons
 
     if (!fast_output || !kept || !count || count > lengthof(fields) || count != desc->natts)
         return false;
+    /* For one integer column the vector already is a Datum/null pair
+     * per row. Let the tuplestore build its minimal tuple directly. */
+    if (count == 1 && vectors[0]->out == 0 && sc_integer_type(vectors[0]->type) &&
+        vectors[0]->type == TupleDescAttr(desc, 0)->atttypid &&
+        !TupleDescAttr(desc, 0)->attisdropped)
+    {
+        Vector *v = vectors[0];
+
+        for (int r = 0; r < kept; ++r)
+        {
+            int pos = v->compact || !rows ? r : rows[r];
+
+            if ((r & 1023) == 0)
+                CHECK_FOR_INTERRUPTS();
+            tuplestore_putvalues(rs->setResult, desc, v->values + pos, v->nulls + pos);
+        }
+        metrics.single_rows += kept;
+        return true;
+    }
     for (int j = 0; j < count; ++j)
     {
         Vector *v = vectors[j];
@@ -1820,10 +2081,73 @@ emit_dense(ReturnSetInfo *rs, Vector **vectors, int count, int n, int kept, cons
     return true;
 }
 
+/* Compare the actual decoded values, not just compressed or wire bytes.
+ * Float sign bits and NaN payloads, bpchar padding and numeric scale must
+ * survive. Compare only the storage width, ignoring unused Datum bits. */
+static bool
+same_field(Form_pg_attribute a, Datum left, Datum right)
+{
+    bytea *x, *y;
+
+    switch (a->attlen)
+    {
+        case 1: return DatumGetBool(left) == DatumGetBool(right);
+        case 2: return DatumGetInt16(left) == DatumGetInt16(right);
+        case 4: return DatumGetUInt32(left) == DatumGetUInt32(right);
+        case 8: return DatumGetInt64(left) == DatumGetInt64(right);
+        case 16: return memcmp(DatumGetPointer(left), DatumGetPointer(right), 16) == 0;
+        case -1: break;
+        default: sc_corrupt();
+    }
+    if (a->atttypid == NUMERICOID)
+    {
+        x = DatumGetByteaP(DirectFunctionCall1(numeric_send, left));
+        y = DatumGetByteaP(DirectFunctionCall1(numeric_send, right));
+    }
+    else
+    {
+        x = DatumGetByteaPP(left);
+        y = DatumGetByteaPP(right);
+    }
+    return VARSIZE_ANY_EXHDR(x) == VARSIZE_ANY_EXHDR(y) &&
+        !memcmp(VARDATA_ANY(x), VARDATA_ANY(y), VARSIZE_ANY_EXHDR(x));
+}
+
+static void
+verify_vectors(TupleDesc desc, Datum *original, Vector **vectors, int n)
+{
+    MemoryContext tmp = AllocSetContextCreate(CurrentMemoryContext, "archive compare row",
+                                              ALLOCSET_SMALL_SIZES);
+    MemoryContext old = MemoryContextSwitchTo(tmp);
+
+    for (int r = 0; r < n; ++r)
+    {
+        Datum values[MaxTupleAttributeNumber];
+        bool nulls[MaxTupleAttributeNumber];
+
+        CHECK_FOR_INTERRUPTS();
+        deform(original[r], desc, values, nulls);
+        for (int j = 0; j < desc->natts; ++j)
+        {
+            Vector *v = vectors[j];
+
+            if (v->att != j || v->nulls[r] != nulls[j] ||
+                (!nulls[j] && !same_field(TupleDescAttr(desc, j), values[j], v->values[r])))
+                ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+                                errmsg("archive round-trip check failed"),
+                                errdetail("Row %d, column %d.", r + 1, j + 1)));
+        }
+        MemoryContextReset(tmp);
+    }
+    MemoryContextSwitchTo(old);
+    MemoryContextDelete(tmp);
+    metrics.verified_rows += n;
+}
+
 static void
 read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
              bytea *mask, bool placeholder, ArrayType *program, ArrayType *bounds,
-             TupleDesc desc, const int *map, IntegerTotal *totals)
+             TupleDesc desc, const int *map, IntegerTotal *totals, Datum *original)
 {
     int width = desc->natts;
     int header = PREFIX + width * ENTRY;
@@ -1865,6 +2189,8 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     data = VARDATA(directory);
     if (memcmp(data, "SCB1", 4) == 0)
     {
+        if (original)
+            sc_corrupt();
         legacy_rows(rs, payload, rowtype, expected, desc, map, totals);
         return;
     }
@@ -1943,7 +2269,7 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
         stats->last_offset = offsets[i];
         stats->last_length = packed;
         v = decode_vector(part, read32(data + PREFIX + ENTRY * i + 8), rowtype,
-                          TupleDescAttr(desc, i), i, n, stats, rows, kept, j < npred);
+                          TupleDescAttr(desc, i), i, n, stats, rows, kept, j < npred, original != NULL);
         /* A cached vector can be reused in a different projection. */
         v->out = map ? map[i] : i;
         pfree(part);
@@ -1988,6 +2314,13 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     }
     if (totals)
         return;
+    if (original)
+    {
+        if (count != width || kept != n)
+            sc_corrupt();
+        verify_vectors(desc, original, vectors, n);
+        return;
+    }
     metrics.emitted += kept;
     metrics.output_columns += (uint64) kept * rs->setDesc->natts;
     start = timer_start();
@@ -2012,6 +2345,39 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
         retain(vectors[j]);
 }
 
+/* Use the normal SCC1 directory, CRC, decompressor and type receivers.
+ * A verification never uses or seeds the backend cache. The entire scratch
+ * context goes away before the next block. No SRF or second array. */
+Datum
+sc_verify_columns(PG_FUNCTION_ARGS)
+{
+    instr_time start = timer_start();
+    ArrayType *items = PG_GETARG_ARRAYTYPE_P(1);
+    Oid type = ARR_ELEMTYPE(items);
+    int n = ArrayGetNItems(ARR_NDIM(items), ARR_DIMS(items));
+    ReturnSetInfo rs = {0};
+    MemoryContext scratch, old;
+    Datum *rows;
+    bool *missing;
+
+    if (n < 1 || n > MAX_ROWS || ARR_NDIM(items) != 1 || ARR_LBOUND(items)[0] != 1 ||
+        !OidIsValid(get_typ_typrelid(type)))
+        sc_corrupt();
+    rs.setDesc = lookup_rowtype_tupdesc(type, -1);
+    scratch = AllocSetContextCreate(CurrentMemoryContext, "archive verify", ALLOCSET_DEFAULT_SIZES);
+    old = MemoryContextSwitchTo(scratch);
+    deconstruct_array(items, type, -1, false, TYPALIGN_DOUBLE, &rows, &missing, &n);
+    if (memchr(missing, true, n * sizeof(bool)))
+        sc_corrupt();
+    read_columns(&rs, PG_GETARG_DATUM(0), type, n, NULL, false, NULL, NULL,
+                 rs.setDesc, NULL, NULL, rows);
+    MemoryContextSwitchTo(old);
+    MemoryContextDelete(scratch);
+    ReleaseTupleDesc(rs.setDesc);
+    timer_stop(start, &metrics.verify_ns);
+    PG_RETURN_VOID();
+}
+
 Datum
 sc_archive_rows(PG_FUNCTION_ARGS)
 {
@@ -2030,7 +2396,7 @@ sc_archive_rows(PG_FUNCTION_ARGS)
                  PG_ARGISNULL(7) ? NULL : PG_GETARG_BYTEA_PP(7),
                  !PG_ARGISNULL(8) && PG_GETARG_BOOL(8),
                  PG_NARGS() > 9 && !PG_ARGISNULL(9) ? PG_GETARG_ARRAYTYPE_P(9) : NULL,
-                 NULL, rs->setDesc, NULL, NULL);
+                 NULL, rs->setDesc, NULL, NULL, NULL);
     MemoryContextSwitchTo(old);
     MemoryContextDelete(scratch);
     PG_RETURN_NULL();
@@ -2106,7 +2472,7 @@ projected_rows(FunctionCallInfo fcinfo, ProjectionKind kind)
     read_columns(rs, PG_GETARG_DATUM(0), rowtype, PG_GETARG_INT32(2), mask,
                  covered,
                  aggregate || PG_ARGISNULL(4) ? NULL : PG_GETARG_ARRAYTYPE_P(4),
-                 aggregate || PG_ARGISNULL(5) ? NULL : PG_GETARG_ARRAYTYPE_P(5), source, map, totals);
+                 aggregate || PG_ARGISNULL(5) ? NULL : PG_GETARG_ARRAYTYPE_P(5), source, map, totals, NULL);
     if (totals)
         emit_totals(rs, totals, PG_GETARG_INT32(2));
     ReleaseTupleDesc(source);
@@ -2164,12 +2530,14 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         ",\"cache_copy_bytes\":" UINT64_FORMAT ",\"skipped_copy_bytes\":" UINT64_FORMAT
         ",\"compression_trials\":" UINT64_FORMAT ",\"compression_saved_bytes\":" UINT64_FORMAT
         ",\"fast_output_rows\":" UINT64_FORMAT ",\"dense_text_rows\":" UINT64_FORMAT
-        ",\"text_allocated_bytes\":" UINT64_FORMAT
+        ",\"single_output_rows\":" UINT64_FORMAT ",\"literal_like_rows\":" UINT64_FORMAT
+        ",\"literal_like_reuses\":" UINT64_FORMAT ",\"verified_rows\":" UINT64_FORMAT
+        ",\"integer_stats_rows\":" UINT64_FORMAT ",\"text_allocated_bytes\":" UINT64_FORMAT
         ",\"regexp_prefix_keys\":" UINT64_FORMAT ",\"regexp_prefix_hits\":" UINT64_FORMAT
         ",\"regexp_calls\":" UINT64_FORMAT
         ",\"regexp_hits\":" UINT64_FORMAT ",\"regexp_bypasses\":" UINT64_FORMAT
         ",\"cache_bytes\":%zu,\"entries\":%d,\"timing_ns\":{"
-        "\"regexp\":" UINT64_FORMAT ","
+        "\"verify\":" UINT64_FORMAT ",\"stats\":" UINT64_FORMAT ",\"regexp\":" UINT64_FORMAT ","
         "\"slice\":" UINT64_FORMAT ",\"lookup\":" UINT64_FORMAT
         ",\"compare\":" UINT64_FORMAT ","
         "\"size\":" UINT64_FORMAT ",\"encode\":" UINT64_FORMAT
@@ -2189,9 +2557,11 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         metrics.admissions, metrics.admission_skips, metrics.admission_probes,
         metrics.admission_reuses, metrics.copy_bytes, metrics.skipped_copy_bytes,
         metrics.trials, metrics.saved, metrics.fast_rows, metrics.dense_text,
+        metrics.single_rows, metrics.literal_rows, metrics.literal_reuses,
+        metrics.verified_rows, metrics.stats_rows,
         metrics.text_allocated, metrics.prefix_keys, metrics.prefix_hits,
         metrics.text_calls, metrics.text_hits, metrics.text_bypass,
-        used_bytes, entries, metrics.text_ns, metrics.slice_ns, metrics.lookup_ns,
+        used_bytes, entries, metrics.verify_ns, metrics.stats_ns, metrics.text_ns, metrics.slice_ns, metrics.lookup_ns,
         metrics.compare_ns, metrics.size_ns, metrics.encode_ns,
         metrics.compress_ns, metrics.decompress_ns, metrics.restore_ns, metrics.emit_ns, metrics.filter_ns,
         metrics.aggregate_ns);

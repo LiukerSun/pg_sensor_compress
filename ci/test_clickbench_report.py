@@ -19,7 +19,7 @@ def archived():
 
 class ClickBenchReportTest(unittest.TestCase):
     def test_published_tables(self):
-        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7"):
+        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8"):
             with self.subTest(version=version):
                 folder = ROOT / "docs" / version / "benchmarks"
                 raw = (folder / "click.json.gz").read_bytes()
@@ -55,6 +55,49 @@ class ClickBenchReportTest(unittest.TestCase):
             if row.startswith("| Q") or row.startswith("| **Sum"):
                 self.assertIn(row.replace("Sum of medians", "合计"), report)
         return raw, versions
+
+    def test_adaptive_archive(self):
+        for demand in (False, True):
+            raw, run = self.check_version_comparison("1.8.7", "1.8.8", on_demand=demand)
+            self.assertEqual(run["settings"]["work_mem"], "4096")
+            for corrupt in [
+                lambda q: q[15]["scan_metrics"]["on"].update(single_output_rows=0),
+                lambda q: q[20]["scan_metrics"]["on"].update(literal_like_rows=1),
+                lambda q: q[23]["scan_metrics"]["on"].update(literal_like_reuses=100001),
+                lambda q: q[32].update(all_groups=99999),
+                lambda q: q[32]["all_groups_sha256"].update(on="wrong"),
+                lambda q: q[32]["limited_output"].update(on="wrong"),
+                lambda q: q[32]["limited_ranks"].update(on=[0] * 10),
+                lambda q: q[32]["group_plans"].pop("previous"),
+            ]:
+                data = json.loads(raw)
+                corrupt(data["queries"])
+                with self.assertRaises(ValueError):
+                    render(data, "f" * 40)
+
+    def test_alternating_writes(self):
+        folder = ROOT / "docs/1.8.8/benchmarks"
+        pairs = json.loads(gzip.decompress((folder / "archive.json.gz").read_bytes()))
+        compare = json.loads(gzip.decompress((folder / "compare.json.gz").read_bytes()))
+        self.assertEqual(pairs["row_digest"], compare["row_digest"])
+        self.assertEqual(pairs["input_sha256"], compare["input_sha256"])
+        self.assertEqual(pairs["block_digest"], compare["archive"]["block_digest"])
+        for arm in ("previous", "archive"):
+            build = compare[arm]
+            self.assertEqual(pairs[build["version"]]["module_sha256"], build["module_sha256"])
+        self.assertEqual([(r["iteration"], r["version"]) for r in pairs["runs"]],
+                         [(i, v) for i in range(1, 5) for v in
+                          (("1.8.7", "1.8.8") if i % 2 else ("1.8.8", "1.8.7"))])
+        for run in pairs["runs"]:
+            self.assertEqual(run["rows"], 100000)
+            for key in ("block_digest", "metadata_digest"):
+                self.assertEqual(run[key], pairs[key])
+            self.assertGreater(run["archive_ms"], 0)
+            if run["version"] == "1.8.8":
+                self.assertEqual(run["integer_stats_rows"], run["rows"])
+                self.assertEqual(run["verified_rows"], run["rows"])
+                self.assertGreater(run["timing_ns"]["verify"], 0)
+                self.assertGreater(run["timing_ns"]["stats"], 0)
 
     def test_prefix_and_projection(self):
         for demand in (False, True):
