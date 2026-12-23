@@ -1,6 +1,7 @@
 *
 !Makefile
-!*.c
-!*.h
 !*.control
-!sensor_compress--*.sql
+!src/
+!src/*.c
+!src/*.h
+!src/*.sql

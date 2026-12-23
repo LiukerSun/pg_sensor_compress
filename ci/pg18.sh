@@ -23,6 +23,10 @@ cd /tmp/build
 make -j2 PG_CONFIG="$PG_CONFIG" with_llvm=no
 stage=/tmp/package
 make PG_CONFIG="$PG_CONFIG" with_llvm=no install DESTDIR="$stage"
+# The 2.0 baseline ships only the current installation script.
+scripts=("$stage$("$PG_CONFIG" --sharedir)"/extension/sensor_compress--*.sql)
+[[ ${#scripts[@]} -eq 1 && ${scripts[0]##*/} == "sensor_compress--$EXT_VERSION.sql" ]]
+cmp "src/sensor_compress--$EXT_VERSION.sql" "${scripts[0]}"
 mkdir -p "$stage/DEBIAN"
 cat > "$stage/DEBIAN/control" <<EOF
 Package: postgresql-18-sensor-compress

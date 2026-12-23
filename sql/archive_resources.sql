@@ -3,7 +3,7 @@
 BEGIN;
 SET LOCAL client_min_messages=warning;
 SET LOCAL plpgsql.check_asserts=on;
-CREATE EXTENSION sensor_compress VERSION '1.8.3';
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 CREATE TABLE resource_readings(ts timestamp, device integer, v integer, detail text);
 INSERT INTO resource_readings
@@ -16,7 +16,6 @@ SET LOCAL sensor_compress.enable_columnar_writes=off;
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('resource_readings',6)=6; END $$;
 SET LOCAL sensor_compress.enable_columnar_writes=on;
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('resource_readings',2000)=1092; END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.4';
 INSERT INTO resource_readings VALUES(NULL,1,7,'hot');
 INSERT INTO resource_reference VALUES(NULL,1,7,'hot');
 ANALYZE resource_readings_sc_blocks;

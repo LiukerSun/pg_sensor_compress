@@ -33,6 +33,11 @@ TIMER = re.compile(rb"^Time: ([\d.]+) ms[^\n]*\n", re.M)
 ENV = dict(os.environ, LC_ALL="C", LANG="C", PGCLIENTENCODING="UTF8")
 
 
+def version_tuple(version):
+    """Compare numeric extension versions, including pre-1.6 two-part versions."""
+    return tuple(map(int, version.split(".")))
+
+
 def fetch_hits():
     # Some proxies ignore Range and advertise the entire 16 GB object.
     # Close the pipe after 40 MiB even when the server returns HTTP 200.
@@ -395,7 +400,7 @@ def benchmark(report, sessions, lines, rounds, reference):
     metrics = sessions["on"].execute(
         "SELECT to_regprocedure('sensor_compress.archive_metrics(boolean)') IS NOT NULL;"
     ).strip() == b"t"
-    check_integer_limit = report["suite"] == "clickbench" and report["archive"]["version"] == "1.8.10"
+    check_integer_limit = report["suite"] == "clickbench" and version_tuple(report["archive"]["version"]) >= (1, 8, 10)
     tied = (31, 33, 36) if check_integer_limit else (31, 33)
     for i, original in enumerate(lines, 1):
         archived = original.replace(" FROM hits", " FROM hits_all")
@@ -531,7 +536,7 @@ def verify_block_groups(report, sessions, lines):
 
 def profile_scans(report, sessions, lines):
     """Replay the same pinned statements after timing, without changing the measured GUCs."""
-    grouped_reader = report["archive"]["version"] in ("1.8.9", "1.8.10")
+    grouped_reader = version_tuple(report["archive"]["version"]) >= (1, 8, 9)
     if grouped_reader:
         verify_block_groups(report, sessions, lines)
     # The pinned Q29 HAVING rejects every group. Check the keys and all
@@ -561,7 +566,7 @@ def profile_scans(report, sessions, lines):
             query.setdefault("scan_metrics", {})[mode] = json_field(
                 conn, "SELECT sensor_compress.archive_metrics(true);")
             if (number in (19, 33) or (grouped_reader and number in (5, 6, *GROUP_KEYS))
-                    or (number == 36 and report["archive"]["version"] == "1.8.10")):
+                    or (number == 36 and version_tuple(report["archive"]["version"]) >= (1, 8, 10))):
                 query.setdefault("group_plans", {})[mode] = json_field(
                     conn, "EXPLAIN (ANALYZE, VERBOSE, BUFFERS, SERIALIZE TEXT, FORMAT JSON) " + sql)[0]
             if number in TEXT_EXPRESSION_QUERIES:

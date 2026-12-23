@@ -14,6 +14,10 @@ import sensor_workload
 
 
 class SampleTest(unittest.TestCase):
+    def test_numeric_versions(self):
+        versions = ["1.6", "1.6.1", "1.8.9", "1.8.10", "2.0.0", "2.0.1"]
+        self.assertEqual(sorted(reversed(versions), key=sample.version_tuple), versions)
+
     def test_hits_download_limits_ignored_range(self):
         prefix = gzip.compress(b"one\ntwo\nthree\n")
         with patch.object(sample.subprocess, "Popen") as start, \

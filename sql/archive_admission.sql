@@ -4,7 +4,7 @@ BEGIN;
 SET LOCAL client_min_messages=warning;
 SET LOCAL plpgsql.check_asserts=on;
 SET LOCAL max_parallel_workers_per_gather=0;
-CREATE EXTENSION sensor_compress VERSION '1.8.4';
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 CREATE TEMP TABLE streams(ts int, x bigint, t timestamp, tz timestamptz, rounded timestamp(2),
     blank int, f real, g double precision, small_value smallint);
@@ -19,7 +19,6 @@ INSERT INTO streams
 CREATE TEMP TABLE original AS SELECT record_send(s) AS bytes FROM streams s;
 CALL sensor_compress.configure_archive('streams','ts',0,13,'s',true);
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('streams')=832; END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.5';
 DO $$ DECLARE m jsonb; BEGIN
     ASSERT current_setting('sensor_compress.enable_archive_cache')='off';
     ASSERT current_setting('sensor_compress.enable_archive_cache_admission')='on';

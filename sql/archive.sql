@@ -4,8 +4,7 @@ BEGIN;
 SET LOCAL client_min_messages = warning;
 SET LOCAL plpgsql.check_asserts = on;
 SET LOCAL TimeZone = 'Asia/Shanghai';
-CREATE EXTENSION sensor_compress VERSION '1.2';
-ALTER EXTENSION sensor_compress UPDATE TO '1.3';
+CREATE EXTENSION sensor_compress;
 
 CREATE TEMP TABLE "Event Log" (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

@@ -5,7 +5,7 @@ SET LOCAL client_min_messages=warning;
 SET LOCAL plpgsql.check_asserts=on;
 SET LOCAL max_parallel_workers_per_gather=0;
 SET LOCAL plan_cache_mode=force_generic_plan;
-CREATE EXTENSION sensor_compress VERSION '1.6';
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 CREATE TEMP TABLE d(ts int, device varchar(50), body text, value int);
 INSERT INTO d SELECT i,CASE WHEN i<10 THEN '仪表甲' WHEN i<20 THEN '' WHEN i<30 THEN 'abc' END,
@@ -13,7 +13,6 @@ INSERT INTO d SELECT i,CASE WHEN i<10 THEN '仪表甲' WHEN i<20 THEN '' WHEN i<
 CREATE TEMP TABLE reference AS TABLE d;
 CALL sensor_compress.configure_archive('d','ts',0,10,'s');
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('d')=40; END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.6.1';
 CALL sensor_compress.configure_device_index('d','device');
 PREPARE pick(varchar) AS SELECT array_agg(ts ORDER BY ts) FROM d_all WHERE device=$1;
 DO $$

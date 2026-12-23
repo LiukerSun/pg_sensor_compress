@@ -3,8 +3,7 @@
 BEGIN;
 SET LOCAL client_min_messages = warning;
 SET LOCAL plpgsql.check_asserts = on;
-CREATE EXTENSION sensor_compress VERSION '1.1';
-ALTER EXTENSION sensor_compress UPDATE TO '1.2';
+CREATE EXTENSION sensor_compress;
 DO $$
 DECLARE
     mid bigint;

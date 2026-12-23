@@ -1,5 +1,6 @@
-"""Exercise upgrade, independent snapshots, role changes and pg_dump on PG18."""
+"""Exercise mixed archive formats, independent snapshots, role changes and pg_dump on PG18."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -7,13 +8,62 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 from clickbench import sample
 
 
+def feature_writers(reader, writer):
+    """Wait for a real row conflict, then commit or abort the first writer."""
+    if reader.execute("SELECT count(*) FROM meter_sc_acl;").strip() != b"1":
+        raise ValueError("Missing project after restore")
+    reader.execute("""CALL sensor_compress.configure_archive_seconds('meter','ts',0,60,'s');
+        DO $$ BEGIN
+            BEGIN
+                INSERT INTO meter VALUES (101,1,1,1);
+                RAISE EXCEPTION 'restored receipt lost';
+            EXCEPTION WHEN unique_violation THEN NULL;
+            END;
+        END $$;""")
+    writer.execute("SET lock_timeout='20s';")
+
+    def race(first, second, finish):
+        reader.execute(f"BEGIN; INSERT INTO meter VALUES {first};")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(writer.execute, second)
+            try:
+                until = time.monotonic() + 10
+                while reader.execute(f"SELECT pg_backend_pid()=ANY(pg_blocking_pids({writer.pid}));").strip() != b"t":
+                    if pending.done():
+                        pending.result()
+                        raise ValueError("Expected a concurrent write conflict")
+                    if time.monotonic() > until:
+                        raise TimeoutError("Writer did not block")
+                    time.sleep(.01)
+                reader.execute(finish)
+            except BaseException:
+                reader.execute("ROLLBACK;")
+                raise
+            pending.result()
+
+    race("(90,1,1,3)", """DO $$ BEGIN
+        INSERT INTO meter VALUES (999,1,1,3);
+        RAISE EXCEPTION 'two writers accepted the same key';
+        EXCEPTION WHEN unique_violation THEN NULL; END $$;""", "COMMIT;")
+    race("(99,1,1,4)", "INSERT INTO meter VALUES (70,1,1,4);", "ROLLBACK;")
+    # Different receipt buckets still contend for a single latest row.
+    race("(100,1,1,5)", "INSERT INTO meter VALUES (95,1,1,5000);", "COMMIT;")
+    if reader.execute("SELECT sensor_compress.compress_expired('meter');").strip() != b"5":
+        raise ValueError("Wrong number of concurrent rows")
+    if reader.execute("SELECT ts,seq FROM meter_latest;").strip() != b"100,5":
+        raise ValueError("Late or aborted write displaced latest row")
+    if reader.execute("SELECT seq FROM meter_all ORDER BY seq;").splitlines() != [b"1", b"2", b"3", b"4", b"5", b"5000"]:
+        raise ValueError("Wrong keys after concurrent replay")
+
+
 def check(source, restored, directory):
-    info = sample.install(source, directory, "1.4")
+    info = sample.install(source, directory, None)
     setup = ""
     env = dict(sample.ENV)
     if directory:
@@ -25,28 +75,21 @@ def check(source, restored, directory):
         INSERT INTO events SELECT i,i%13,md5(i::text),i/3.0 FROM generate_series(0,199) i;
         CREATE TABLE expected AS TABLE events;
         CALL sensor_compress.configure_archive('events','ts',0,10,'s');
+        SET sensor_compress.enable_columnar_writes=off;
         SELECT sensor_compress.compress_expired('events',100);
-        ALTER EXTENSION sensor_compress UPDATE TO '1.5';
-        CALL sensor_compress.configure_archive('events','ts',0,10,'s');
+        SET sensor_compress.enable_columnar_writes=on;
         SELECT sensor_compress.compress_expired('events',90);
-        ALTER EXTENSION sensor_compress UPDATE TO '1.6';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.6.1';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.7.0';
         CALL sensor_compress.configure_archive('events','ts',0,10,'s',on_demand_stats=>true);
         CALL sensor_compress.configure_device_index('events','device',true);
         SELECT sensor_compress.backfill_device_index('events',2);
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.0';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.1';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.2';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.4';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.5';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.6';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.7';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.8';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.9';
-        ALTER EXTENSION sensor_compress UPDATE TO '1.8.10';
         CALL sensor_compress.configure_archive_seconds('events','ts',900,10,'s');
+        CREATE TABLE meter(ts int,project int,device int,seq bigint);
+        CALL sensor_compress.configure_archive('meter','ts',0,60,'s');
+        INSERT INTO meter VALUES (10,1,1,1);
+        SELECT sensor_compress.compress_expired('meter');
+        CALL sensor_compress.configure_archive_features('meter','project','{device,seq}','{device}','seq');
+        INSERT INTO meter_sc_acl VALUES (1,to_regrole(quote_ident(current_user)),false);
+        INSERT INTO meter VALUES (20,1,1,2);
         """)
     digest = "SELECT md5(record_send(t)) FROM events_all AS t ORDER BY 1;"
     expected = sample.psql(source, digest.replace("events_all", "expected"))
@@ -68,6 +111,7 @@ def check(source, restored, directory):
     with ExitStack() as stack:
         reader = sample.connect(stack, restored, info, "sensor_compress.enable_archive_cache")
         writer = sample.connect(stack, restored, info)
+        feature_writers(reader, writer)
         reader.execute("""BEGIN;
             SELECT block_id FROM events_sc_blocks WHERE device_ids IS NULL
             ORDER BY block_id LIMIT 1 FOR UPDATE;""")
@@ -147,7 +191,7 @@ def check(source, restored, directory):
             RELEASE builtin_acl;""")
         if (b"_archive_integer_totals" not in reader.execute("EXPLAIN (VERBOSE) " + shifted)
                 or reader.execute(shifted) != writer.execute(shifted)):
-            raise ValueError("View-only shared sum failed after upgrade and restore")
+            raise ValueError("View-only shared sum failed after restore")
         # Replacing the addition and aggregate must preserve their EXECUTE checks.
         for signature in ("int48pl(integer,bigint)", "sum(bigint)"):
             reader.execute(f"""SAVEPOINT original_acl;

@@ -4,19 +4,18 @@ BEGIN;
 SET LOCAL client_min_messages = warning;
 SET LOCAL plpgsql.check_asserts = on;
 SET LOCAL TimeZone = 'UTC';
-CREATE EXTENSION sensor_compress VERSION '1.3';
+CREATE EXTENSION sensor_compress;
 CREATE TEMP TABLE measures (
     removed int, "at" bigint, small smallint, s int, big bigint, "Total $" numeric(24,3),
     x real, y double precision, missing numeric, label text
 );
 ALTER TABLE measures DROP COLUMN removed;
-CALL sensor_compress.configure_archive('measures','at',7,10,'s');
+CALL sensor_compress.configure_archive('measures','at',7,10,'s',true);
 INSERT INTO measures VALUES
     (0,1,10,9007199254740993,1.001,1.5,9,NULL,'a'),
     (2,2,NULL,9007199254740995,2.002,NULL,12,NULL,'a'),
     (10,3,20,NULL,NULL,2.5,18,NULL,'b');
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('measures')=3; END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.4';
 LOAD 'sensor_compress';
 SET LOCAL sensor_compress.enable_archive_stats = on;
 INSERT INTO measures VALUES (11,NULL,30,0,3.003,3.5,NULL,NULL,'c');
@@ -24,15 +23,9 @@ DO $$
 BEGIN
     ASSERT sensor_compress.compress_expired('measures')=1;
     ASSERT (SELECT count(*) FROM measures_all)=4;
-    BEGIN
-        PERFORM sensor_compress.backfill_archive_stats('measures');
-        RAISE EXCEPTION 'unconfigured archive accepted';
-    EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL;
-    END;
 END
 $$;
-CALL sensor_compress.configure_archive('measures','at',7,10,'s');
-CALL sensor_compress.configure_archive('measures','at',7,10,'s');
+CALL sensor_compress.configure_archive('measures','at',7,10,'s',false);
 CREATE TEMP TABLE before_fill AS SELECT block_id,payload FROM measures_sc_blocks;
 INSERT INTO measures VALUES
     (20,4,40,2,4.004,4.5,21,NULL,'d'),

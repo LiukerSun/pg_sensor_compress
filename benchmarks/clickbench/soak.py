@@ -157,7 +157,7 @@ def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--candidate-dir", type=Path, help="Default: local installed PG18 package")
-    p.add_argument("--candidate-version", default="1.8.5")
+    p.add_argument("--candidate-version")
     p.add_argument("--require-continuous", action="store_true")
     p.add_argument("--seconds", type=int, default=7200)
     p.add_argument("--interval", type=float, default=2, help="Minimum seconds between rotation starts")

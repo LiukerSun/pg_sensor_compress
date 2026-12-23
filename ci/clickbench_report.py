@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 from clickbench.sample import (GROUP_KEYS, HASHES, INTEGER_FILTER_QUERIES, REV, ROWS,
-                              SCAN_QUERIES, STATS, TEXT_EXPRESSION_QUERIES)
+                              SCAN_QUERIES, STATS, TEXT_EXPRESSION_QUERIES, version_tuple)
 from process_memory import simultaneous_peak
 
 
@@ -197,13 +197,13 @@ def verify_text_expressions(data):
         q = data["queries"][number-1]
         plans, scans = q.get("text_plans", {}), q.get("scan_metrics", {})
         check(set(plans) == set(scans) == modes, f"Q{number} missing text replay")
-        if number == 29 and data["archive"]["version"] in ("1.8.7", "1.8.8", "1.8.9", "1.8.10"):
+        if number == 29 and version_tuple(data["archive"]["version"]) >= (1, 8, 7):
             hashes = q.get("group_sha256", {})
             check(q.get("group_rows") == 1358 and set(hashes) == modes | {"plain"}
                   and len(set(hashes.values())) == 1, "Q29 grouped output differs")
         for mode, m in scans.items():
             version = data["archive" if mode == "on" else mode]["version"]
-            if version in ("1.8.9", "1.8.10"):
+            if version_tuple(version) >= (1, 8, 9):
                 plan = plans[mode].get("Plan", {})
                 check(plan.get("Actual Rows") == 0 and any(
                     node.get("Node Type") == "Aggregate" and "sum(" in node.get("Filter", "")
@@ -222,7 +222,7 @@ def verify_text_expressions(data):
                 if number == 29:
                     check(0 < m["regexp_prefix_hits"] <= m["regexp_prefix_keys"] <= rows
                           and m["regexp_prefix_hits"] <= m["regexp_hits"], "Q29 invalid prefix hits")
-            active = number == 29 and version in ("1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8")
+            active = number == 29 and (1, 8, 4) <= version_tuple(version) < (1, 8, 9)
             plan = plans[mode].get("Plan", {})
             check(plan.get("Actual Rows") == 0 and any(
                 node.get("Node Type") == "Aggregate" and "count(*)" in node.get("Filter", "")
@@ -283,18 +283,19 @@ def verify_topn_scan(query, mode, metrics):
 def verify_scans(data):
     blocks = data["archive"]["blocks"]
     modes = {"on"} | ({"demand", "previous"} & data.keys())
-    legacy = data["archive"]["version"] == "1.8.0"
+    release = version_tuple(data["archive"]["version"])
+    legacy = release == (1, 8, 0)
     widths = {5: 1, 6: 1, 11: 2, 13: 1, 17: 2, 18: 2, 19: 3,
               21: 1, 22: 2, 23: 4, 24: 105, 25: 2, 31: 5, 33: 4, 34: 1, 35: 1}
     # Non-null columns used only after the predicate, in source column order.
     late = {11: ("10",), 23: ("10",), 25: ("5",), 31: ("8", "16", "21", "39")}
-    adaptive = data["archive"]["version"] in ("1.8.8", "1.8.9", "1.8.10")
+    adaptive = release >= (1, 8, 8)
     numbers = SCAN_QUERIES_180 if legacy else SCAN_QUERIES
     if adaptive:
         numbers += (16, 36)
         widths.update({16: 1, 36: 1})
     for number in numbers:
-        if number == 33 and data["archive"]["version"] not in ("1.8.7", "1.8.8", "1.8.9", "1.8.10"):
+        if number == 33 and release < (1, 8, 7):
             continue
         samples = data["queries"][number - 1].get("scan_metrics", {})
         check(set(samples) == modes, f"Q{number} missing scan metrics")
@@ -305,9 +306,9 @@ def verify_scans(data):
                   all(m["timing_ns"][phase] >= 0 for phase in
                       ("slice", "decompress", "restore", "filter", "emit")),
                   f"Q{number} invalid {mode} scan counters")
-            if mode == "previous" or (data["archive"]["version"] in ("1.8.9", "1.8.10") and number in BLOCK_GROUPS):
+            if mode == "previous" or (release >= (1, 8, 9) and number in BLOCK_GROUPS):
                 continue
-            if data["archive"]["version"] in ("1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9", "1.8.10"):
+            if release >= (1, 8, 5):
                 check(not any(m.get(k, -1) for k in ("cache_copy_bytes", "cache_admissions",
                       "admission_skips", "admission_probes", "admission_reuses", "skipped_copy_bytes")),
                       f"Q{number} cache used during uncached replay")
@@ -323,7 +324,7 @@ def verify_scans(data):
             check(m["projected_blocks"] == blocks and
                   m["emitted_fields"] == rows * widths[number],
                   f"Q{number} unexpected {mode} projection")
-            if data["archive"]["version"] in ("1.8.7", "1.8.8", "1.8.9", "1.8.10") and number in (19, 33):
+            if release >= (1, 8, 7) and number in (19, 33):
                 check(m["fast_output_rows"] == rows == ROWS and
                       m["dense_text_rows"] == (ROWS if number == 19 else 0)
                       and set(columns) == ({"5", "10", "40"} if number == 19 else {"1", "8", "16", "21"}),
@@ -336,7 +337,7 @@ def verify_scans(data):
                 check(m.get("literal_like_rows") == expected[number] and
                       0 <= m.get("literal_like_reuses", -1) <= expected[number],
                       f"Q{number} missing literal LIKE scan")
-            topn = data["archive"]["version"] == "1.8.10" and number in (33, 36)
+            topn = release >= (1, 8, 10) and number in (33, 36)
             if topn:
                 verify_topn_scan(data["queries"][number-1], mode, m)
             if adaptive and number == 33:
@@ -468,15 +469,16 @@ def render(data, commit):
     plans = any("aggregate_plans" in q for q in data["queries"])
     check(not plans or scans, "Missing scan counters for profiled aggregates")
     check(not compare_demand or scans, "Missing on-demand diagnostic replay")
+    release = version_tuple(data["archive"]["version"])
     if scans:
         verify_scans(data)
-        if data["archive"]["version"] in ("1.8.9", "1.8.10"):
+        if release >= (1, 8, 9):
             verify_block_groups(data, arms)
-    profiled = scans and (data["archive"]["version"] in ("1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9", "1.8.10") or plans)
-    shifted = profiled and data["archive"]["version"] in ("1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9", "1.8.10")
+    profiled = scans and (release >= (1, 8, 2) or plans)
+    shifted = profiled and release >= (1, 8, 3)
     if shifted:
         verify_integer_filters(data)
-        if data["archive"]["version"] in ("1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9", "1.8.10"):
+        if release >= (1, 8, 4):
             verify_text_expressions(data)
     totals = {arm: 0.0 for arm in arms}
     lines = []
@@ -485,10 +487,10 @@ def render(data, commit):
         check(query["stable"], f"Q{number} changed between rounds")
         # With the smaller transition state, Q33 can return other tied keys.
         # Require both the actual LIMIT output and every ordered group.
-        tied = number == 33 and data["archive"]["version"] in ("1.8.8", "1.8.9", "1.8.10")
+        tied = number == 33 and release >= (1, 8, 8)
         if tied:
             verify_limited_members(query, arms)
-        integer_limit = number == 36 and data["archive"]["version"] == "1.8.10"
+        integer_limit = number == 36 and release >= (1, 8, 10)
         if integer_limit:
             verify_integer_topn(query, arms)
         hashes = query.get("all_groups_sha256" if number == 31 or tied or integer_limit else "result_sha256", {})
@@ -547,9 +549,9 @@ def render(data, commit):
         *lines, "",
         "Q31 retains the original timed LIMIT. Verification compares all groups to handle ties.",
         *(["Q33 also checks all 100,000 groups and the ten returned members per arm."]
-          if version in ("1.8.8", "1.8.9", "1.8.10") else []),
+          if release >= (1, 8, 8) else []),
         *(["Q36 checks all 7,071 groups and the same ten members in descending count order."]
-          if version == "1.8.10" else []),
+          if release >= (1, 8, 10) else []),
         "This development sample is separate from the official full-dataset leaderboard.",
         "",
     ])

@@ -4,7 +4,7 @@ BEGIN;
 SET LOCAL client_min_messages=warning;
 SET LOCAL plpgsql.check_asserts=on;
 SET LOCAL max_parallel_workers_per_gather=0;
-CREATE EXTENSION sensor_compress VERSION '1.8.8';
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 CREATE TEMP TABLE g(ts bigint, gone int, area int, who bigint, qty smallint, reading int,
                     moment timestamp, label text, name varchar(12));
@@ -25,7 +25,6 @@ SET LOCAL sensor_compress.enable_columnar_writes=off;
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('g',40)=40; END $$;
 SET LOCAL sensor_compress.enable_columnar_writes=on;
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('g',500)=500; END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.9';
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('g',900)=900; END $$;
 
 -- Use top-level queries so the planner hook sees the aggregate itself.

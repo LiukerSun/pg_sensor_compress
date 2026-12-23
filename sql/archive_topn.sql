@@ -5,7 +5,7 @@ SET LOCAL client_min_messages=warning;
 SET LOCAL plpgsql.check_asserts=on;
 SET LOCAL max_parallel_workers_per_gather=0;
 SET LOCAL plan_cache_mode=force_generic_plan;
-CREATE EXTENSION sensor_compress VERSION '1.8.9';
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 
 -- Frequencies 4..94. The most frequent keys include all combinations of
@@ -24,7 +24,6 @@ SET LOCAL sensor_compress.enable_columnar_writes=off;
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('readings',150)=150; END $$;
 SET LOCAL sensor_compress.enable_columnar_writes=on;
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('readings',1450)=1450; END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.10';
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('readings',2100)=2100; END $$;
 
 ANALYZE readings;

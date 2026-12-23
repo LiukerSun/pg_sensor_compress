@@ -6,7 +6,7 @@ SET LOCAL plpgsql.check_asserts=on;
 SET LOCAL max_parallel_workers_per_gather=0;
 SET LOCAL plan_cache_mode=force_generic_plan;
 SET LOCAL TIME ZONE 'Asia/Shanghai';
-CREATE EXTENSION sensor_compress VERSION '1.5';
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 CREATE TEMP TABLE readings(
     old int, ts int, device bigint, amount numeric(12,4), sample timestamptz,
@@ -21,13 +21,14 @@ FROM generate_series(0,19) i;
 CREATE TEMP TABLE reference AS TABLE readings;
 CALL sensor_compress.configure_archive('readings','ts',0,10,'s');
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('readings')=20; END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.6';
+SET LOCAL sensor_compress.enable_archive_late_materialization=off;
 DO $$ DECLARE x text; BEGIN
     PERFORM sensor_compress.archive_metrics(true);
     SELECT note INTO x FROM readings_all WHERE ts=2;
     ASSERT x=(SELECT note FROM reference WHERE ts=2);
     ASSERT (sensor_compress.archive_metrics(true)->>'filter_blocks')::int=0;
 END $$;
+SET LOCAL sensor_compress.enable_archive_late_materialization=on;
 CALL sensor_compress.configure_archive('readings','ts',0,10,'s');
 
 -- One filter stream per visited block, even with two bounds on that column.
@@ -102,8 +103,8 @@ DO $$ DECLARE cond text; m jsonb; BEGIN
     EXCEPTION WHEN invalid_parameter_value THEN NULL;
     END;
     BEGIN
-        CALL sensor_compress.configure_device_index('readings','note');
-        RAISE EXCEPTION 'accepted text device';
+        CALL sensor_compress.configure_device_index('readings','data');
+        RAISE EXCEPTION 'accepted bytea device';
     EXCEPTION WHEN invalid_parameter_value THEN NULL;
     END;
 END $$;
@@ -182,7 +183,6 @@ DO $$ DECLARE cond text; row record; a text[]; b text[]; n bigint; BEGIN
     ASSERT n=33 AND (sensor_compress.archive_metrics(true)->>'placeholders')::int=7;
 END $$;
 
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
 SET LOCAL sensor_compress.enable_columnar_writes=on;
 CREATE TEMP TABLE flags(ts bigint, flag smallint, k int, code bigint, note text);
 INSERT INTO flags VALUES

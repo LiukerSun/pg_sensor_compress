@@ -1,6 +1,6 @@
 # 1.8.10 · ClickBench 整数分组前十名
 
-[配置与升级](../README.md) · [复现命令](../../../benchmarks/clickbench/README.md#复现-1810-对照) · [原始数据校验和](SHA256SUMS) · [#4](https://github.com/LiukerSun/pg_sensor_compress/issues/4)
+[开发快照说明](../README.md) · [复现命令](../../../benchmarks/clickbench/README.md#复现-1810-对照) · [原始数据校验和](SHA256SUMS) · [#4](https://github.com/LiukerSun/pg_sensor_compress/issues/4)
 
 **本轮默认查询合计从 298.011 降至 259.111 ms，减少 13.05%。** [1.8.9 独立默认组](../../1.8.9/benchmarks/README.md)中，Q33 单条 52.152 ms，占 43 条查询合计的 14.25%。它的 10 万组计数全部为 1，只需返回十组。1.8.10 先对整个冷热输入精确计数，让 PostgreSQL 只为入选的键计算最终聚合。
 

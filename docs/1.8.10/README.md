@@ -4,18 +4,9 @@
 
 查询“出现最频繁的十组设备和事件”时，如果不同的组合很多，PostgreSQL 可能先为每个组合维护聚合状态，分批写到临时文件，最后只返回十行。1.8.10 在符合条件的执行计划里加入 `Archive Top-N`，先对完整输入计数，仅将入选分组的全部原始行交给 PostgreSQL 做最终聚合。应用仍向原表写入、查询 `*_all` 视图。
 
-## 安装和升级
+## 使用方式
 
-适用于 PostgreSQL 18。先在独立实例验证备份可恢复，按[安装说明](../../README.md#快速开始)安装新文件，重新建立已加载旧模块的连接。空库执行 `CREATE EXTENSION sensor_compress;`，已有数据库逐库升级。
-
-```sql
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.10';
-SELECT extversion FROM pg_extension WHERE extname='sensor_compress';
-LOAD 'sensor_compress';
-SHOW sensor_compress.archive_topn_kb;
-```
-
-已有归档、列帧、视图、索引和统计无需重写。可将 `sensor_compress.archive_topn_kb` 设为 0 并重新规划，以停用新路径。若需回退整个扩展，请停止写入和归档，在独立实例安装旧版文件，恢复升级前备份，补齐并核对升级后增量再切换。未提供原地降级脚本。
+1.8.10 是[开发分支快照](https://github.com/LiukerSun/pg_sensor_compress/commit/2b9d53cf207b845c4d4ec1135221f404b5d837a1)，相关优化随 [2.0.0](../2.0.0/README.md) 一起发布。原始报告保留测试时的版本号。可在当前会话将 `sensor_compress.archive_topn_kb` 设为 0 并重新规划，以停用此路径。
 
 ## 适用范围
 

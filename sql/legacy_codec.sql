@@ -3,18 +3,17 @@
 BEGIN;
 SET LOCAL client_min_messages = warning;
 SET LOCAL plpgsql.check_asserts = on;
-CREATE EXTENSION sensor_compress VERSION '1.0';
+CREATE EXTENSION sensor_compress;
 CALL sensor_compress.create_store('pg_temp', 'old_store');
 CREATE TEMP TABLE inputs AS
 SELECT 31::bigint AS stream_id, i::bigint AS time_ns, (2*i*i-7*i+100)::float8 AS value
 FROM generate_series(0,255) i;
 DO $$
 BEGIN
-    ASSERT sensor_compress.compress_into('inputs', 'old_store') = 256;
+    ASSERT sensor_compress.compress_into('inputs', 'old_store', 'legacy') = 256;
     ASSERT (SELECT substring(payload FOR 4) = 'SCT1'::bytea FROM old_store);
 END
 $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.1';
 
 DO $$
 DECLARE
@@ -112,4 +111,4 @@ BEGIN
 END
 $$;
 ROLLBACK;
-\echo sensor_compress upgrade tests passed
+\echo sensor_compress legacy codec tests passed

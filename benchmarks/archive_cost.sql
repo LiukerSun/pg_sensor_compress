@@ -1,18 +1,16 @@
 \set ON_ERROR_STOP on
--- Run in an empty database. Compare the two paths of the same 1.4 binary.
--- A binding created before the update has no column_stats until reconfigured.
+-- Compare the same data with and without precomputed statistics in a clean database.
 BEGIN;
 SET LOCAL TimeZone='UTC';
 SET LOCAL client_min_messages=warning;
-CREATE EXTENSION sensor_compress VERSION '1.3';
+CREATE EXTENSION sensor_compress;
 CREATE TEMP TABLE fixture AS
 SELECT timestamptz '2000-01-01' + i * interval '4 seconds' AS ts,
        (CASE WHEN i%13<>0 THEN (i%12345-6200)/1000.0 END)::numeric(16,3) AS reading,
        i::bigint AS counter
 FROM generate_series(0,99999) i;
-CREATE TEMP TABLE legacy (LIKE fixture);
-CALL sensor_compress.configure_archive('legacy','ts',7,3600);
-ALTER EXTENSION sensor_compress UPDATE TO '1.4';
+CREATE TEMP TABLE on_demand (LIKE fixture);
+CALL sensor_compress.configure_archive('on_demand','ts',7,3600,NULL,true);
 CREATE TEMP TABLE current_binding (LIKE fixture);
 CALL sensor_compress.configure_archive('current_binding','ts',7,3600);
 CREATE TEMP TABLE timings (trial int, stats boolean, ms numeric);
@@ -25,9 +23,9 @@ DECLARE
     elapsed numeric;
 BEGIN
     FOR trial IN 0..9 LOOP
-        TRUNCATE legacy,current_binding,legacy_sc_blocks,current_binding_sc_blocks RESTART IDENTITY;
+        TRUNCATE on_demand,current_binding,on_demand_sc_blocks,current_binding_sc_blocks RESTART IDENTITY;
         FOREACH enabled IN ARRAY ARRAY[trial%2=0,trial%2<>0] LOOP
-            target := CASE WHEN enabled THEN 'current_binding' ELSE 'legacy' END;
+            target := CASE WHEN enabled THEN 'current_binding' ELSE 'on_demand' END;
             EXECUTE format('INSERT INTO %s TABLE fixture',target);
             started := clock_timestamp();
             n := sensor_compress.compress_expired(target,100000);
@@ -39,8 +37,9 @@ BEGIN
                 INSERT INTO timings VALUES(trial,enabled,elapsed);
             END IF;
         END LOOP;
-        IF EXISTS (SELECT FROM legacy_sc_blocks l FULL JOIN current_binding_sc_blocks c USING(slot)
-                   WHERE l.payload IS DISTINCT FROM c.payload OR c.column_stats IS NULL) THEN
+        IF EXISTS (SELECT FROM on_demand_sc_blocks l FULL JOIN current_binding_sc_blocks c USING(slot)
+                   WHERE l.payload IS DISTINCT FROM c.payload OR l.column_stats IS NOT NULL
+                      OR c.column_stats IS NULL) THEN
             RAISE EXCEPTION 'compressed blocks differ';
         END IF;
     END LOOP;
