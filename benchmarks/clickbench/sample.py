@@ -33,6 +33,11 @@ TIMER = re.compile(rb"^Time: ([\d.]+) ms[^\n]*\n", re.M)
 ENV = dict(os.environ, LC_ALL="C", LANG="C", PGCLIENTENCODING="UTF8")
 
 
+def version_tuple(version):
+    """Compare numeric extension versions, including pre-1.6 two-part versions."""
+    return tuple(map(int, version.split(".")))
+
+
 def fetch_hits():
     # Some proxies ignore Range and advertise the entire 16 GB object.
     # Close the pipe after 40 MiB even when the server returns HTTP 200.
@@ -307,7 +312,7 @@ def query_trial(index, sessions, statements, rounds):
             elapsed, output = sessions[mode].measure(statements[mode])
             hashes[mode].append(hashlib.sha256(output).hexdigest())
             if trial == 0:
-                if index == 33:
+                if index in (33, 36):
                     result.setdefault("limited_output", {})[mode] = output.decode()
                 result["first_ms"][mode] = elapsed
                 result["result_rows"][mode] = sum(1 for _ in csv.reader(io.StringIO(output.decode())))
@@ -362,6 +367,32 @@ def verify_group_limit(q, sessions, original):
         q["limited_ranks"][mode] = [ranks[row] for row in limited]
 
 
+def verify_integer_limit(q, sessions, original):
+    """Q36 has an internal tie. Check the actual order by count, every
+    returned key and the full ordered output, including the LIMIT boundary."""
+    suffix = " ORDER BY c DESC LIMIT 10;"
+    if not original.endswith(suffix) or not q["stable"]:
+        raise ValueError("Unexpected or unstable Q36")
+    sql = original[:-len(suffix)] + " ORDER BY c DESC, ClientIP;"
+    full = sessions["plain"].execute(sql)
+    rows = full.decode().splitlines()
+    if len(rows) != 7071 or len(set(rows)) != len(rows):
+        raise ValueError("Unexpected Q36 groups")
+    counts = [int(row.rsplit(",", 1)[1]) for row in rows[:11]]
+    if counts[9] <= counts[10]:
+        raise ValueError("Unexpected tie on the Q36 LIMIT boundary")
+    q.update(all_groups=len(rows), all_groups_sha256={}, limited_counts=counts)
+    for mode, session in sessions.items():
+        result = full if mode == "plain" else session.execute(sql.replace(" FROM hits", " FROM hits_all"))
+        if result != full:
+            raise ValueError(f"Q36 {mode} grouped values differ")
+        q["all_groups_sha256"][mode] = hashlib.sha256(result).hexdigest()
+        limited = q["limited_output"][mode].splitlines()
+        if (sorted(limited) != sorted(rows[:10]) or
+                [int(row.rsplit(",", 1)[1]) for row in limited] != counts[:10]):
+            raise ValueError(f"Invalid Q36 {mode} LIMIT members or ordering")
+
+
 def benchmark(report, sessions, lines, rounds, reference):
     report["backend_pids"] = {k: session.pid for k, session in sessions.items()}
     if len(set(report["backend_pids"].values())) != len(sessions):
@@ -369,6 +400,8 @@ def benchmark(report, sessions, lines, rounds, reference):
     metrics = sessions["on"].execute(
         "SELECT to_regprocedure('sensor_compress.archive_metrics(boolean)') IS NOT NULL;"
     ).strip() == b"t"
+    check_integer_limit = report["suite"] == "clickbench" and version_tuple(report["archive"]["version"]) >= (1, 8, 10)
+    tied = (31, 33, 36) if check_integer_limit else (31, 33)
     for i, original in enumerate(lines, 1):
         archived = original.replace(" FROM hits", " FROM hits_all")
         if archived == original:
@@ -423,10 +456,12 @@ def benchmark(report, sessions, lines, rounds, reference):
         if q["stats_plan"] and not (q["stable"] and same and q["plain_on_equal"]):
             raise ValueError(f"Aggregate result mismatch at Q{i}")
         if "demand" in sessions and (not q["stable"] or
-                (i not in (31, 33) and not (q["plain_on_equal"] and same and q["demand_on_equal"]))):
+                (i not in tied and not (q["plain_on_equal"] and same and q["demand_on_equal"]))):
             raise ValueError(f"Archive policy comparison failed at Q{i}")
     if report["suite"] == "clickbench":
         verify_group_limit(report["queries"][32], sessions, lines[32])
+        if check_integer_limit:
+            verify_integer_limit(report["queries"][35], sessions, lines[35])
     fast = {q["id"] for q in report["queries"] if q["stats_plan"]}
     if report["suite"] == "clickbench" and report["toggle"] == STATS and not {1, 3, 4, 7}.issubset(fast):
         raise ValueError("Expected aggregate fast paths missing")
@@ -481,8 +516,8 @@ def verify_block_groups(report, sessions, lines):
                 hashes[mode] = hashlib.sha256(result).hexdigest()
         report["queries"][number-1].update(complete_rows=rows, complete_sha256=hashes)
 
-    # Q33's mixed SUM and AVG keep the deferred-mean plan. Replay just the
-    # same keys and COUNT outside timing to exercise the runtime bailout.
+    # Replay the same keys with COUNT and no LIMIT outside timing to
+    # exercise block-local high-cardinality fallback independently of Top-N.
     sql = "SELECT WatchID, ClientIP, count(*) FROM hits GROUP BY 1,2 ORDER BY 1,2;"
     native = sessions["plain"].execute(sql)
     check = {"rows": len(native.splitlines()), "plain": hashlib.sha256(native).hexdigest()}
@@ -501,7 +536,7 @@ def verify_block_groups(report, sessions, lines):
 
 def profile_scans(report, sessions, lines):
     """Replay the same pinned statements after timing, without changing the measured GUCs."""
-    grouped_reader = report["archive"]["version"] == "1.8.9"
+    grouped_reader = version_tuple(report["archive"]["version"]) >= (1, 8, 9)
     if grouped_reader:
         verify_block_groups(report, sessions, lines)
     # The pinned Q29 HAVING rejects every group. Check the keys and all
@@ -530,7 +565,8 @@ def profile_scans(report, sessions, lines):
                 raise ValueError(f"Q{number} {mode} result changed during scan replay")
             query.setdefault("scan_metrics", {})[mode] = json_field(
                 conn, "SELECT sensor_compress.archive_metrics(true);")
-            if number in (19, 33) or (grouped_reader and number in (5, 6, *GROUP_KEYS)):
+            if (number in (19, 33) or (grouped_reader and number in (5, 6, *GROUP_KEYS))
+                    or (number == 36 and version_tuple(report["archive"]["version"]) >= (1, 8, 10))):
                 query.setdefault("group_plans", {})[mode] = json_field(
                     conn, "EXPLAIN (ANALYZE, VERBOSE, BUFFERS, SERIALIZE TEXT, FORMAT JSON) " + sql)[0]
             if number in TEXT_EXPRESSION_QUERIES:

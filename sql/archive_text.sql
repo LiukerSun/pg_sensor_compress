@@ -5,7 +5,7 @@ SET LOCAL client_min_messages=warning;
 SET LOCAL plpgsql.check_asserts=on;
 SET LOCAL max_parallel_workers_per_gather=0;
 SET LOCAL plan_cache_mode=force_generic_plan;
-CREATE EXTENSION sensor_compress VERSION '1.7.0';
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 CREATE TEMP TABLE docs(ts int, a text, b varchar(20), v int, note text);
 INSERT INTO docs VALUES
@@ -17,11 +17,12 @@ CREATE TEMP TABLE ref AS TABLE docs;
 CALL sensor_compress.configure_archive('docs','ts',0,10,'s');
 DO $$ BEGIN
     ASSERT sensor_compress.compress_expired('docs')=9;
+    SET LOCAL sensor_compress.enable_archive_late_materialization=off;
     PERFORM sensor_compress.archive_metrics(true);
     PERFORM v FROM docs_all WHERE a LIKE '%b%';
     ASSERT (sensor_compress.archive_metrics(true)->>'filter_blocks')::int=0;
 END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.0';
+SET LOCAL sensor_compress.enable_archive_late_materialization=on;
 CREATE TEMP TABLE stories(ts int, title text, url varchar(32), phrase text, body text);
 INSERT INTO stories VALUES
     (0,'读数0','ok0','','discard'),
@@ -35,7 +36,6 @@ INSERT INTO stories VALUES
 CREATE TEMP TABLE stories_ref AS TABLE stories;
 CALL sensor_compress.configure_archive('stories','ts',0,60,'s');
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('stories')=8; END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.1';
 
 -- Visit phrase, title and url in a different order from the SQL and disk.
 -- Keep source row numbers when a later filter drops more rows.
@@ -75,6 +75,8 @@ END $$;
 
 -- A dropped source column, SQL aliases, hot rows, GROUP BY, DISTINCT,
 -- window partitions and a sort key outside the SELECT list.
+-- Exercise narrow projection separately from block preaggregation.
+SET LOCAL sensor_compress.enable_archive_preaggregation=off;
 CREATE TEMP TABLE groups_src(ts int, removed int, firstcol text, n int, lastcol varchar(30));
 ALTER TABLE groups_src DROP COLUMN removed;
 INSERT INTO groups_src SELECT i,'k'||(i%4),i%5,'v'||(i%3) FROM generate_series(1,30) i;
@@ -254,14 +256,14 @@ DO $$ DECLARE want int[]; got int[]; BEGIN
         WHERE message LIKE '事件1%' AND category <> '';
     ASSERT got=want;
 END $$;
--- The archive was created with an older reader, without the optional helpers.
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
+-- Disabling text reuse leaves the original PostgreSQL expression in the plan.
+SET LOCAL sensor_compress.enable_archive_text_reuse=off;
 DO $$ DECLARE plan jsonb; BEGIN
     EXECUTE $q$EXPLAIN (VERBOSE, FORMAT JSON) SELECT regexp_replace(firstcol,'k','t'),
         avg(length(lastcol)) FROM groups_src_all GROUP BY 1$q$ INTO plan;
     ASSERT plan::text NOT LIKE '%_archive_regexp_replace%';
 END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.4';
+SET LOCAL sensor_compress.enable_archive_text_reuse=on;
 SET LOCAL sensor_compress.enable_archive_cache=off;
 SET LOCAL sensor_compress.enable_archive_timing=on;
 CREATE TEMP TABLE urls(ts int, link text);

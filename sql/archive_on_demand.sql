@@ -6,7 +6,7 @@ SET LOCAL plpgsql.check_asserts = on;
 SET LOCAL plan_cache_mode = force_generic_plan;
 SET LOCAL max_parallel_workers_per_gather = 0;
 SET LOCAL TimeZone = 'UTC';
-CREATE EXTENSION sensor_compress VERSION '1.6.1';
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 CREATE TEMP TABLE events (
     removed int, ts bigint, device text, v int, small smallint, big bigint,
@@ -21,10 +21,8 @@ INSERT INTO events VALUES
 INSERT INTO reference TABLE events;
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('events') = 2; END $$;
 CREATE TEMP TABLE original AS TABLE events_sc_blocks;
-ALTER EXTENSION sensor_compress UPDATE TO '1.7.0';
 
--- Old bindings remain writable without reconfiguration. A call that only
--- changes retention, or adds a device index, preserves an explicit choice.
+-- Changes to retention or the device index must preserve the statistics policy.
 INSERT INTO events VALUES (8,'a',50,3,1,7.125,0.5,8,'c');
 INSERT INTO reference TABLE events;
 DO $$ BEGIN
@@ -69,16 +67,14 @@ DO $$ BEGIN
 END $$;
 -- A single missing field must not make a block disappear.
 UPDATE events_sc_blocks SET column_stats=column_stats-'v' WHERE first_time=8;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.1';
 DO $$ DECLARE total bigint; m jsonb; BEGIN
     PERFORM sensor_compress.archive_metrics(true);
     SELECT sum(v) INTO total FROM events_all;
     ASSERT total = (SELECT sum(v) FROM reference);
     m:=sensor_compress.archive_metrics(true);
-    ASSERT (m->>'emitted_rows')::int=7 AND (m->>'emitted_fields')::int=63,m::text;
+    ASSERT (m->>'summarized_rows')::int=7 AND (m->>'emitted_rows')::int=3
+       AND (m->>'emitted_fields')::int=6,m::text;
 END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.2';
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.3';
 -- Only two shared slots, even for a long projection. Mix hot rows,
 -- precomputed blocks, missing statistics, and multiple result types.
 DO $$ DECLARE got record; want record; m jsonb; stmt text; BEGIN
@@ -99,7 +95,7 @@ DO $$ DECLARE got record; want record; m jsonb; stmt text; BEGIN
     ASSERT (m->>'summarized_rows')::int=0,m::text;
     SET LOCAL sensor_compress.enable_archive_stats=on;
 END $$;
--- Upgrade existing views in place. Only three blocks need v, including
+-- Only three blocks need v, including
 -- one with incomplete metadata and one with entirely NULL values.
 DO $$ DECLARE got record; want record; m jsonb; BEGIN
     PERFORM sensor_compress.archive_metrics(true);

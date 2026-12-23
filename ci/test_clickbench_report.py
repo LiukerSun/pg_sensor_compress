@@ -19,7 +19,7 @@ def archived():
 
 class ClickBenchReportTest(unittest.TestCase):
     def test_published_tables(self):
-        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9"):
+        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9", "1.8.10"):
             with self.subTest(version=version):
                 folder = ROOT / "docs" / version / "benchmarks"
                 raw = (folder / "click.json.gz").read_bytes()
@@ -55,6 +55,63 @@ class ClickBenchReportTest(unittest.TestCase):
             if row.startswith("| Q") or row.startswith("| **Sum"):
                 self.assertIn(row.replace("Sum of medians", "合计"), report)
         return raw, versions
+
+    def test_integer_topn_buffers(self):
+        folder = ROOT / "docs/1.8.10/benchmarks"
+        for name in ("click", "compare", "demand"):
+            def read(suffix):
+                with gzip.open(folder / (name + suffix + ".json.gz")) as f:
+                    return json.load(f)
+
+            primary, small = read(""), read("-16mb")
+            for result, buffers in ((primary, "16384"), (small, "2048")):
+                self.assertEqual(result["settings"]["shared_buffers"], buffers)
+                self.assertEqual(result["settings"]["work_mem"], "4096")
+                self.assertEqual(result["settings"]["block_size"], "8192")
+                render(result, "f" * 40)
+            self.assertEqual(primary["row_digest"], small["row_digest"])
+            for arm in ("archive", "previous", "demand"):
+                if arm in primary:
+                    for key in ("version", "module_sha256", "block_digest", "total_bytes", "metadata_bytes"):
+                        self.assertEqual(primary[arm][key], small[arm][key])
+
+    def test_repeat_integer_topn(self):
+        folder = ROOT / "docs/1.8.10/benchmarks"
+        runs = []
+        for name in ("demand", "demand-repeat"):
+            with gzip.open(folder / (name + ".json.gz")) as f:
+                data = json.load(f)
+            self.assertTrue(data["compare_on_demand"])
+            render(data, "f" * 40)
+            runs.append(data)
+        for key in ("row_digest", "settings", "input_sha256"):
+            self.assertEqual(runs[0][key], runs[1][key])
+        for arm in ("previous", "archive"):
+            for key in ("version", "module_sha256", "block_digest", "total_bytes", "metadata_bytes"):
+                self.assertEqual(runs[0][arm][key], runs[1][arm][key])
+
+    def test_integer_topn(self):
+        for demand in (False, True):
+            raw, run = self.check_version_comparison("1.8.9", "1.8.10", on_demand=demand)
+            self.assertEqual(run["settings"]["work_mem"], "4096")
+            for corrupt in [
+                lambda q: q[32]["scan_metrics"]["on"].update(topn_groups=99999),
+                lambda q: q[32]["scan_metrics"]["on"].update(topn_peak_bytes=4194305),
+                lambda q: q[32]["scan_metrics"]["on"].update(topn_fallbacks=1),
+                lambda q: q[32]["group_plans"]["on"]["Plan"].update(Plans=[]),
+                lambda q: q[32]["limited_ranks"].update(on=[0]*10),
+                lambda q: q[35]["scan_metrics"]["on"].update(topn_output_rows=10),
+                lambda q: q[35]["group_plans"].pop("previous"),
+                lambda q: q[35].update(all_groups=7070),
+                lambda q: q[35]["all_groups_sha256"].update(on="wrong"),
+                lambda q: q[35]["limited_output"].update(on="wrong"),
+                lambda q: q[35]["limited_counts"].pop(),
+                lambda q: q[28]["complete_sha256"].update(previous="wrong"),
+            ]:
+                data = json.loads(raw)
+                corrupt(data["queries"])
+                with self.assertRaises(ValueError):
+                    render(data, "f" * 40)
 
     def test_block_preaggregation(self):
         for demand in (False, True):

@@ -4,7 +4,7 @@ BEGIN;
 SET LOCAL client_min_messages = warning;
 SET LOCAL plpgsql.check_asserts = on;
 SET LOCAL max_parallel_workers_per_gather = 0;
-CREATE EXTENSION sensor_compress VERSION '1.8.6';
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 CREATE TEMP TABLE vectors(ts bigint, flag boolean, v smallint, n int, f float8, c varchar, note text);
 INSERT INTO vectors
@@ -16,7 +16,6 @@ INSERT INTO vectors
 CREATE TEMP TABLE original AS TABLE vectors;
 CALL sensor_compress.configure_archive('vectors','ts',0,1000,'s');
 DO $$ BEGIN ASSERT sensor_compress.compress_expired('vectors',100)=100; END $$;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.7';
 
 -- Old, fast and compact blocks share a view. No codec-specific read setting.
 DO $$

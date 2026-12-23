@@ -34,6 +34,7 @@
 #include "utils/typcache.h"
 #include "codec.h"
 #include "archive_group.h"
+#include "archive_topn.h"
 
 PG_FUNCTION_INFO_V1(sc_columnar_supported);
 PG_FUNCTION_INFO_V1(sc_binary_size);
@@ -2584,6 +2585,7 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
     initStringInfo(&json);
     appendStringInfoChar(&json, '{');
     sc_group_metrics(&json, PG_GETARG_BOOL(0));
+    sc_topn_metrics(&json, PG_GETARG_BOOL(0));
     appendStringInfo(&json,
         "\"blocks\":" UINT64_FORMAT ",\"directory_bytes\":" UINT64_FORMAT
         ",\"legacy\":" UINT64_FORMAT ",\"full\":" UINT64_FORMAT

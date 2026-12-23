@@ -5,7 +5,7 @@ SET LOCAL client_min_messages=warning;
 SET LOCAL plpgsql.check_asserts=on;
 SET LOCAL max_parallel_workers_per_gather=0;
 SET LOCAL plan_cache_mode=force_generic_plan;
-CREATE EXTENSION sensor_compress VERSION '1.8.7';
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 
 CREATE TEMP TABLE samples(ts bigint, k int, i smallint, j int, s text, "x""y" bigint);
@@ -23,7 +23,6 @@ DO $$ BEGIN ASSERT sensor_compress.compress_expired('samples',20)=20; END $$;
 CREATE TEMP TABLE prior AS
     SELECT sensor_compress._archive_stats(array_agg(r ORDER BY ts)) AS facts,
            sensor_compress._verified_columns(array_agg(r ORDER BY ts)) AS packed FROM samples r;
-ALTER EXTENSION sensor_compress UPDATE TO '1.8.8';
 
 -- The same integer facts, escaped identifiers, bigint overflow carry,
 -- and identical frames. A verification must neither use nor seed the cache.

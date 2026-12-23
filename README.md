@@ -2,7 +2,7 @@
 
 PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的日志和事件表。应用照常用 `INSERT` 写入，近期明细和压缩后的历史数据都留在同一个数据库。
 
-[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [1.8.9 配置与升级](docs/1.8.9/README.md) · [历史文档](#历史文档)
+[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [2.0.0 安装与配置](docs/2.0.0/README.md) · [历史文档](#历史文档)
 
 ## 工作原理
 
@@ -16,23 +16,13 @@ PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的
 | `events_sc_blocks` | 存放压缩块、时间范围、行数和可选的数值列统计 |
 | `events_all` | 只读视图，查询原表和全部历史行 |
 
-加载模块后，查询可先筛选压缩块，读取过滤列，再还原命中行的其他字段。支持在读取时筛选[文本 `LIKE`、`NOT LIKE` 和 `<>`](docs/1.8.0/README.md#适用范围)。1.8.1 会先做开销较低的判断，后续过滤列只还原剩余候选行。1.8.3 还支持整数 `<>`、`IN` 和[部分 AND 条件下推](docs/1.8.3/README.md#行过滤)。设备分布稀疏时，可选用[整数或文本设备索引](docs/1.6.1/README.md#文本设备索引)跳过无关块。支持并行读取和可选的[会话缓存](docs/1.6.1/README.md#会话缓存)。
-
-默认归档时预计算数值列统计，加快简单的 `COUNT`、`SUM`、`MIN`、`MAX` 和 `AVG`。1.7.0 可[按表改为查询时计算](docs/1.7.0/README.md#配置示例)。已有统计继续使用。1.8.2 可在读取器内[按块汇总整数](docs/1.8.2/README.md#执行路径)，带时间条件的简单聚合只传递所需列。1.8.3 对符合条件的 [`SUM(x + 常量)`](docs/1.8.3/README.md#同列求和) 共享同一列的总和与非空计数。
-
-1.8.4 可在分组时[复用重复文本的正则替换结果](docs/1.8.4/README.md#分组文本)。可以分别限制归档扫描申请的工作进程数和单连接缓存，并查看向量、元组及峰值占用。1.8.5 支持[在缓存接近预算时减少低复用列的写入](docs/1.8.5/README.md#缓存准入)，也加快了无空值的定宽列读取。
-
-1.8.6 支持[按秒设置普通表热窗口](docs/1.8.6/README.md#普通表的热窗口)，可查看最老过期数据。独立的[波形示例](examples/bridge_archive/README.md)支持按秒暂存、整包转存、跨冷热回放、外部调度和按项目预览到期历史。删除默认关闭。
-
-1.8.7 增加[三种列压缩策略](docs/1.8.7/README.md#普通表压缩策略)，支持在分组时按前缀复用正则结果、批量还原文本和加快有序波形的单块写入。已有归档无需重新编码。
-
-1.8.8 加快[单列整数投影、文本过滤、归档校验和分组均值](docs/1.8.8/README.md#执行路径)。默认归档仍逐列解压，按原始行顺序比较每个值。已有块和统计信息可继续使用。
-
-1.8.9 支持[块内分组、精确去重和文本聚合](docs/1.8.9/README.md#执行路径)。先在每个压缩块内合并重复键，再由 PostgreSQL 跨块和热表完成最终聚合。遇到高基数或内存不足时自动转为逐行输出。
+查询可按时间、设备和列统计跳过无关块，只解码需要的列。支持按块聚合、整数分组 Top-N、并行读取及可选的会话缓存。普通表以外，还支持[时序读数](docs/1.4/guide.md#时序读数)、[MQTT 消息](docs/1.4/guide.md#mqtt-与原始字节)和[波形归档](examples/bridge_archive/README.md)。
 
 ## 快速开始
 
-以下命令在仓库根目录执行，适用于已安装 PostgreSQL 18 的 Debian 系系统。也可以[用 Docker 试用](docs/1.4/guide.md#docker-试用)。
+**2.0.0 从空库安装。** 发布包只有[一份安装 SQL](src/sensor_compress--2.0.0.sql)，由 PostgreSQL 在 `CREATE EXTENSION` 时自动执行。1.x 脚本保留在[旧版标签](https://github.com/LiukerSun/pg_sensor_compress/tree/v1.8.9)中。已有测试库请先看[数据迁移说明](docs/2.0.0/README.md#安装与数据迁移)。
+
+可下载 [Debian 13 amd64 安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/tag/v2.0.0)，也可在 PostgreSQL 18 服务器上从源码构建。
 
 ```sh
 sudo apt-get install build-essential postgresql-server-dev-18 libzstd-dev
@@ -41,10 +31,10 @@ make PG_CONFIG="$PG_CONFIG" with_llvm=no
 sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```
 
-连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[查看升级步骤](docs/1.8.9/README.md#安装和升级)。
+连接新库并启用扩展。示例使用临时表，最后回滚。
 
 ```sql
-CREATE EXTENSION IF NOT EXISTS sensor_compress;
+CREATE EXTENSION sensor_compress;
 LOAD 'sensor_compress';
 
 BEGIN;
@@ -65,48 +55,37 @@ ROLLBACK;
 
 对已有表，由表所有者调用一次 `configure_archive`，传入实际表名和时间列。用现有调度器定时调用 `compress_expired`，默认每次最多处理 10,000 行。详见[配置与调度](docs/1.4/guide.md#配置)。
 
+### 可选的项目隔离、去重和最新值
+
+假设已绑定普通表 `readings`。只传需要的选项即可。第一次开启时会锁表，读取已有冷热数据并补建辅助表，旧块无需重写。
+
+```sql
+CALL sensor_compress.configure_archive_features(
+    'readings',
+    project_column => 'project_id',
+    dedup_columns => ARRAY['device_id','seq'],
+    latest_columns => ARRAY['device_id'],
+    latest_tiebreaker => 'seq'
+);
+SELECT * FROM readings_sc_opts;
+SELECT * FROM readings_latest;
+```
+
+启用项目隔离后，普通角色需要[按项目授权](docs/2.0.0/README.md#项目授权)。项目列会自动加入消息键和最新值分组。重复消息会报唯一冲突并回滚该条写入语句。最新值按采集时间和可选的次序列更新，离线补传不会覆盖更新的读数。详见[配置与关闭](docs/2.0.0/README.md#配置规则)。
+
 ## 性能实测
 
-**1.8.9 本地实测** · PostgreSQL 18.7，Linux arm64，固定 ClickBench 单日样本 10 万行、105 列。关闭并行和解码缓存，每条查询预热一次后交错计时九轮。下表为 43 条查询各自中位数之和，同一行来自同一次测试。
+[普通表实测与原始数据](docs/2.0.0/benchmarks/README.md)使用两个独立构建。32 轮交替写入中，每千行中位耗时从 1.8.9 的 3.319 ms 变为 2.0.0 默认配置的 3.300 ms。10 万行连续序号样本下，两版压缩载荷相同，归档后含索引均节省 98.33% 空间。
 
-| 统计策略 | 1.8.8 | 1.8.9 | 合计耗时降低 |
-| --- | ---: | ---: | ---: |
-| 默认预计算 | 529.194 ms | **318.371 ms** | 39.84% |
-| 按需计算 | 509.000 ms | **306.713 ms** | 39.74% |
-
-[独立四组对照](docs/1.8.9/benchmarks/README.md)中，原生 PG 为 1,921.771 ms，默认和按需分别为 **366.036 ms** 和 **372.953 ms**。两组各有 43 条快于同轮原生表，含索引空间分别节省 **91.44%** 和 **91.52%**。Q9、Q10 各自将 10 万行归并为 7,275 个局部键，仍做跨块精确去重。报告另核对完整分组及 Q31、Q33 的并列边界。结果受数据分布及机器负载影响。
-
-1.8.7 的[独立波形与生命周期实测](docs/1.8.7/benchmarks/lifecycle.md)覆盖 399 路 100 Hz 写入、区间回放、暂停补传和滚动清理。交替写入的每批中位数从 15.998 降至 8.446 ms，尾延迟在两次测试间波动。基准仅手动运行，PR 和发版流程验证安装包及数据正确性。
-
-1.8.5 的会话缓存另在独立 Linux 环境完成连续两小时验证。四个连接共核对 72,020 次查询，保留量均在各自预算内。缓存仍默认关闭，启用前建议按实际并发和查询组合复测尾延迟。
-
-[1.8.8 逐条耗时与归档写入](docs/1.8.8/benchmarks/README.md) · [1.8.7 逐条耗时与压缩策略](docs/1.8.7/benchmarks/README.md) · [1.8.6 逐条耗时与两小时验证](docs/1.8.6/benchmarks/README.md) · [1.8.5 逐条耗时、缓存和并发写入](docs/1.8.5/benchmarks/README.md) · [1.8.4 逐条耗时、分组文本和资源占用](docs/1.8.4/benchmarks/README.md) · [1.8.3 逐条耗时、同列求和与整数过滤](docs/1.8.3/benchmarks/README.md) · [1.8.2 逐条耗时、聚合计数与内存](docs/1.8.2/benchmarks/README.md) · [1.8.1 逐条耗时、读取计数与统计策略](docs/1.8.1/benchmarks/README.md) · [1.8.0 逐条耗时、解码计数与统计策略](docs/1.8.0/benchmarks/README.md) · [1.7.0 查询、归档与内存实测](docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](docs/1.6.1/benchmarks/README.md) · [历史业务测试](docs/1.6.1/history/business.md) · [历史服务器报告](docs/1.6.1/history/README.md)
+另做 14 轮七组对照。三项全开后，千行写入比同组默认配置多耗时 48.61%，含辅助表节省 96.82% 空间。读取 100 台设备最新记录从历史视图的 73.605 ms 降到最新值表的 0.0915 ms。
 
 ## 使用限制
 
 - 投影列越多、命中行越多，解码和还原开销越大。会话缓存默认关闭。
-- 归档成功后，历史行从原表移出。原表的唯一约束、更新和删除仅覆盖剩余行。
-- 仅支持独立普通表。分区表、继承表、启用行级安全的表、被外键引用的表，以及有活动删除触发器或删除规则的表均不支持。
+- 原表的唯一约束、更新和删除仅覆盖剩余行。跨冷热唯一性需显式配置消息键。启用去重或最新值后只支持追加写入，插件用语句级触发器维护辅助表。历史键冲突会报 `23505`，原表 `ON CONFLICT DO NOTHING` 无法静默跳过该冲突。
+- 项目模式在原表和最新值表使用插件管理的 RLS，在冷热视图按项目过滤。已有任意 RLS 策略和强制 RLS 不支持自动接管。
+- 仅支持独立普通表。分区表、继承表、被外键引用的表，以及有业务删除触发器或删除规则的表均不支持。
 
 ## 历史文档
 
-- [1.8.8 文档](docs/1.8.8/README.md)
-- [1.8.7 文档](docs/1.8.7/README.md)
-- [1.8.6 文档](docs/1.8.6/README.md)
-- [1.8.5 文档](docs/1.8.5/README.md)
-- [1.8.4 文档](docs/1.8.4/README.md)
-- [1.8.3 文档](docs/1.8.3/README.md)
-- [1.8.2 文档](docs/1.8.2/README.md)
-- [1.8.1 文档](docs/1.8.1/README.md)
-- [1.8.0 文档](docs/1.8.0/README.md)
-- [1.7.0 文档](docs/1.7.0/README.md)
-- [1.6.1 文档](docs/1.6.1/README.md)
-- [1.6 文档](docs/1.6/README.md)
-- [1.5 文档](docs/1.5/README.md)
-- [1.4 文档](docs/1.4/README.md)
-
-## 参考
-
-- [时序读数](docs/1.4/guide.md#时序读数) · [MQTT 与原始字节](docs/1.4/guide.md#mqtt-与原始字节) · [回归测试](sql/)
-- [历史查询性能与适用范围](docs/1.4/benchmarks/README.md) · [可复现的测试流程](docs/1.4/testing.md)
-- [开发、测试、性能分析、发版与分支清理](docs/1.4/release.md)
+[按主题和版本查看文档](docs/README.md) · [ClickBench 复测](benchmarks/clickbench/README.md) · [SQL 回归用例](sql/) · [构建和发版流程](.github/workflows/release.yml)
