@@ -2,7 +2,7 @@
 
 PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的日志和事件表。应用照常用 `INSERT` 写入，近期明细和压缩后的历史数据都留在同一个数据库。
 
-[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [1.8.9 配置与升级](docs/1.8.9/README.md) · [历史文档](#历史文档)
+[快速开始](#快速开始) · [性能实测](#性能实测) · [下载安装包](https://github.com/LiukerSun/pg_sensor_compress/releases/latest) · [1.8.10 配置与升级](docs/1.8.10/README.md) · [历史文档](#历史文档)
 
 ## 工作原理
 
@@ -30,6 +30,8 @@ PostgreSQL 无损压缩扩展，适合持续写入、很少修改历史记录的
 
 1.8.9 支持[块内分组、精确去重和文本聚合](docs/1.8.9/README.md#执行路径)。先在每个压缩块内合并重复键，再由 PostgreSQL 跨块和热表完成最终聚合。遇到高基数或内存不足时自动转为逐行输出。
 
+1.8.10 加快[按计数取前几名的整数分组](docs/1.8.10/README.md#适用范围)。对于符合条件的复合键，先统计完整冷热输入，再把入选分组的原始行交给 PostgreSQL 聚合。每个扫描节点的缓冲区默认最多 4 MiB，受 `work_mem` 限制。
+
 ## 快速开始
 
 以下命令在仓库根目录执行，适用于已安装 PostgreSQL 18 的 Debian 系系统。也可以[用 Docker 试用](docs/1.4/guide.md#docker-试用)。
@@ -41,7 +43,7 @@ make PG_CONFIG="$PG_CONFIG" with_llvm=no
 sudo make PG_CONFIG="$PG_CONFIG" with_llvm=no install
 ```
 
-连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[查看升级步骤](docs/1.8.9/README.md#安装和升级)。
+连接目标数据库并启用扩展。示例使用临时表，最后回滚。已有旧版请先[查看升级步骤](docs/1.8.10/README.md#安装和升级)。
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS sensor_compress;
@@ -67,20 +69,20 @@ ROLLBACK;
 
 ## 性能实测
 
-**1.8.9 本地实测** · PostgreSQL 18.7，Linux arm64，固定 ClickBench 单日样本 10 万行、105 列。关闭并行和解码缓存，每条查询预热一次后交错计时九轮。下表为 43 条查询各自中位数之和，同一行来自同一次测试。
+**1.8.10 本地实测** · PostgreSQL 18.7，Linux arm64，固定 ClickBench 单日样本 10 万行、105 列，`shared_buffers=128MB`，`work_mem=4MB`。关闭并行和解码缓存，每条查询预热一次后交错计时九轮。下表为 43 条查询各自中位数之和，同一行来自同一次测试。
 
-| 统计策略 | 1.8.8 | 1.8.9 | 合计耗时降低 |
+| 统计策略 | 1.8.9 | 1.8.10 | 合计耗时降低 |
 | --- | ---: | ---: | ---: |
-| 默认预计算 | 529.194 ms | **318.371 ms** | 39.84% |
-| 按需计算 | 509.000 ms | **306.713 ms** | 39.74% |
+| 默认预计算 | 298.011 ms | **259.111 ms** | 13.05% |
+| 按需计算 | 336.284 ms | **299.792 ms** | 10.85% |
 
-[独立四组对照](docs/1.8.9/benchmarks/README.md)中，原生 PG 为 1,921.771 ms，默认和按需分别为 **366.036 ms** 和 **372.953 ms**。两组各有 43 条快于同轮原生表，含索引空间分别节省 **91.44%** 和 **91.52%**。Q9、Q10 各自将 10 万行归并为 7,275 个局部键，仍做跨块精确去重。报告另核对完整分组及 Q31、Q33 的并列边界。结果受数据分布及机器负载影响。
+[独立四组对照](docs/1.8.10/benchmarks/README.md)中，原生 PG 为 1,386.956 ms，默认和按需分别为 **257.600 ms** 和 **261.866 ms**。含索引空间分别节省 **91.44%** 和 **91.52%**。Q33 读取全部 10 万行后只向原生聚合器传递 10 行，聚合写入临时页从 326 降至 0。报告包含 Q31、Q33、Q36 的并列核对和额外缓冲区占用。结果受数据分布及机器负载影响。
 
 1.8.7 的[独立波形与生命周期实测](docs/1.8.7/benchmarks/lifecycle.md)覆盖 399 路 100 Hz 写入、区间回放、暂停补传和滚动清理。交替写入的每批中位数从 15.998 降至 8.446 ms，尾延迟在两次测试间波动。基准仅手动运行，PR 和发版流程验证安装包及数据正确性。
 
 1.8.5 的会话缓存另在独立 Linux 环境完成连续两小时验证。四个连接共核对 72,020 次查询，保留量均在各自预算内。缓存仍默认关闭，启用前建议按实际并发和查询组合复测尾延迟。
 
-[1.8.8 逐条耗时与归档写入](docs/1.8.8/benchmarks/README.md) · [1.8.7 逐条耗时与压缩策略](docs/1.8.7/benchmarks/README.md) · [1.8.6 逐条耗时与两小时验证](docs/1.8.6/benchmarks/README.md) · [1.8.5 逐条耗时、缓存和并发写入](docs/1.8.5/benchmarks/README.md) · [1.8.4 逐条耗时、分组文本和资源占用](docs/1.8.4/benchmarks/README.md) · [1.8.3 逐条耗时、同列求和与整数过滤](docs/1.8.3/benchmarks/README.md) · [1.8.2 逐条耗时、聚合计数与内存](docs/1.8.2/benchmarks/README.md) · [1.8.1 逐条耗时、读取计数与统计策略](docs/1.8.1/benchmarks/README.md) · [1.8.0 逐条耗时、解码计数与统计策略](docs/1.8.0/benchmarks/README.md) · [1.7.0 查询、归档与内存实测](docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](docs/1.6.1/benchmarks/README.md) · [历史业务测试](docs/1.6.1/history/business.md) · [历史服务器报告](docs/1.6.1/history/README.md)
+[1.8.9 逐条耗时与块内分组](docs/1.8.9/benchmarks/README.md) · [1.8.8 逐条耗时与归档写入](docs/1.8.8/benchmarks/README.md) · [1.8.7 逐条耗时与压缩策略](docs/1.8.7/benchmarks/README.md) · [1.8.6 逐条耗时与两小时验证](docs/1.8.6/benchmarks/README.md) · [1.8.5 逐条耗时、缓存和并发写入](docs/1.8.5/benchmarks/README.md) · [1.8.4 逐条耗时、分组文本和资源占用](docs/1.8.4/benchmarks/README.md) · [1.8.3 逐条耗时、同列求和与整数过滤](docs/1.8.3/benchmarks/README.md) · [1.8.2 逐条耗时、聚合计数与内存](docs/1.8.2/benchmarks/README.md) · [1.8.1 逐条耗时、读取计数与统计策略](docs/1.8.1/benchmarks/README.md) · [1.8.0 逐条耗时、解码计数与统计策略](docs/1.8.0/benchmarks/README.md) · [1.7.0 查询、归档与内存实测](docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](docs/1.6.1/benchmarks/README.md) · [历史业务测试](docs/1.6.1/history/business.md) · [历史服务器报告](docs/1.6.1/history/README.md)
 
 ## 使用限制
 
@@ -90,6 +92,7 @@ ROLLBACK;
 
 ## 历史文档
 
+- [1.8.9 文档](docs/1.8.9/README.md)
 - [1.8.8 文档](docs/1.8.8/README.md)
 - [1.8.7 文档](docs/1.8.7/README.md)
 - [1.8.6 文档](docs/1.8.6/README.md)

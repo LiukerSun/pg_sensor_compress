@@ -1,6 +1,6 @@
 # ClickBench 复现手册
 
-[1.8.9 实测](../../docs/1.8.9/benchmarks/README.md) · [1.8.8 实测](../../docs/1.8.8/benchmarks/README.md) · [1.8.7 实测](../../docs/1.8.7/benchmarks/README.md) · [1.8.6 实测](../../docs/1.8.6/benchmarks/README.md) · [1.8.5 实测](../../docs/1.8.5/benchmarks/README.md) · [1.8.4 实测](../../docs/1.8.4/benchmarks/README.md) · [1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
+[1.8.10 实测](../../docs/1.8.10/benchmarks/README.md) · [1.8.9 实测](../../docs/1.8.9/benchmarks/README.md) · [1.8.8 实测](../../docs/1.8.8/benchmarks/README.md) · [1.8.7 实测](../../docs/1.8.7/benchmarks/README.md) · [1.8.6 实测](../../docs/1.8.6/benchmarks/README.md) · [1.8.5 实测](../../docs/1.8.5/benchmarks/README.md) · [1.8.4 实测](../../docs/1.8.4/benchmarks/README.md) · [1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
 ## GitHub Actions 手动运行
 
@@ -29,7 +29,7 @@ cd "$work"
 sample="$src/benchmarks/clickbench/sample.py"
 python3 "$sample" --prepare
 python3 "$sample" --suite clickbench --rounds 9 --serial --include-on-demand --profile-scans \
-    --candidate-version 1.8.9 --output sample.json
+    --candidate-version 1.8.10 --output sample.json
 ```
 
 脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。
@@ -101,6 +101,26 @@ python3 "$sample" --compare "$work/baseline" --candidate-dir "$work/candidate" \
 
 脚本只在创建扩展的连接设置 `extension_control_path`。记录实际 `extversion` 和 C 函数的 `probin`，并校验独立目录中的模块绝对路径和 SHA-256。可对同一 SQL 版本的不同模块做比较。仅在候选构建使用旧式行数组载荷时加 `--profile-decoder`，单独预热并测量解压字节、还原数组、逐行计数三条累计耗时，结果在 `decoder_ms`。
 
+### 复现 1.8.10 对照
+
+使用上面的 `build_archive_module` 函数和固定样本目录。以下命令假设 `HEAD` 为已提交的 1.8.10 源码，PostgreSQL 服务账户能读取两个独立模块目录。主对照与 1.8.9 的发布样本均用 `shared_buffers=128MB`、`work_mem=4MB`。1.8.10 保持默认 `sensor_compress.archive_topn_kb=4096`。可在独立实例先用 `SHOW shared_buffers;` 核查，原始文件内 `settings.shared_buffers` 的单位为数据库页。
+
+```bash
+build_archive_module v1.8.9 "$work/base189"
+build_archive_module HEAD "$work/build1810"
+args=(--candidate-dir "$work/build1810" --candidate-version 1.8.10 --suite clickbench --rounds 9 --serial --profile-scans)
+base=(--compare "$work/base189" --baseline-version 1.8.9)
+python3 -B "$sample" "${args[@]}" --include-on-demand --output click.json
+python3 -B "$sample" "${args[@]}" "${base[@]}" --output compare.json
+python3 -B "$sample" "${args[@]}" "${base[@]}" --compare-on-demand --output demand.json
+python3 -B "$sample" "${args[@]}" "${base[@]}" --compare-on-demand --output demand-repeat.json
+for f in click compare demand demand-repeat; do
+    python3 -B "$src/ci/clickbench_report.py" "$f.json" "$(git -C "$src" rev-parse HEAD)" > "$f.md"
+done
+```
+
+Q33 和 Q36 保留原始 SQL 计时及首次输出，逐轮检查稳定性。在计时之外核对 Q33 的全部 100,000 组和十个互异成员。Q36 按计数降序、ClientIP 升序核对全部 7,071 组，检查第十名和第十一名的计数边界、实际前十名集合与顺序。只允许相同计数的成员交换位置。诊断回放记录两个查询的 `group_plans`、`topn_*` 和临时页，保留上一版全部分组检查。另有一组使用 `shared_buffers=16MB` 的记录，详情见[报告](../../docs/1.8.10/benchmarks/README.md)。
+
 ### 复现 1.8.9 对照
 
 在固定输入所在目录中，使用上面的 `build_archive_module` 函数。以下命令假设 `HEAD` 为已提交的 1.8.9 源码。请让 PostgreSQL 服务账户能够访问两个模块目录。保持 `work_mem=4MB` 和默认 512 KiB 的块内分组预算。
@@ -113,7 +133,8 @@ base=(--compare "$work/base188" --baseline-version 1.8.8)
 python3 -B "$sample" "${args[@]}" --include-on-demand --output click.json
 python3 -B "$sample" "${args[@]}" "${base[@]}" --output compare.json
 python3 -B "$sample" "${args[@]}" "${base[@]}" --compare-on-demand --output demand.json
-for f in click compare demand; do
+python3 -B "$sample" "${args[@]}" "${base[@]}" --compare-on-demand --output demand-repeat.json
+for f in click compare demand demand-repeat; do
     python3 -B "$src/ci/clickbench_report.py" "$f.json" "$(git -C "$src" rev-parse HEAD)" > "$f.md"
 done
 ```

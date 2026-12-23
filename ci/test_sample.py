@@ -51,6 +51,28 @@ class SampleTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "grouped values"):
                 sample.verify_group_limit(query, sessions, sql)
 
+    def test_integer_topn_members(self):
+        sessions = {"plain": Mock(), "on": Mock()}
+        counts = [457, 387, 352, 301, 285, 274, 274, 266, 254, 242, 230]
+        rows = [f"{i},1,2,3,{c}\n" for i, c in enumerate(counts + [1] * (7071-len(counts)))]
+        full = "".join(rows).encode()
+        for conn in sessions.values():
+            conn.execute.return_value = full
+        members = rows[:10]
+        members[5], members[6] = members[6], members[5]
+        q = {"stable": True, "limited_output": {"plain": "".join(rows[:10]), "on": "".join(members)}}
+        sql = "SELECT ClientIP FROM hits ORDER BY c DESC LIMIT 10;"
+        sample.verify_integer_limit(q, sessions, sql)
+        self.assertEqual(q["all_groups"], 7071)
+        self.assertEqual(q["limited_counts"], counts)
+        for bad in (rows[:9], rows[:9] + rows[10:11], rows[:9] + rows[8:9], rows[:10][::-1]):
+            q["limited_output"]["on"] = "".join(bad)
+            with self.assertRaisesRegex(ValueError, "LIMIT members"):
+                sample.verify_integer_limit(q, sessions, sql)
+        sessions["plain"].execute.return_value = full.replace(b",230\n", b",242\n")
+        with self.assertRaisesRegex(ValueError, "boundary"):
+            sample.verify_integer_limit(q, sessions, sql)
+
     def test_arguments(self):
         self.assertEqual(sample.arguments([]).rounds, 9)
         self.assertTrue(sample.arguments(["--include-on-demand"]).include_on_demand)

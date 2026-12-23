@@ -9,6 +9,7 @@
 #include "fmgr.h"
 #include "codec.h"
 #include "archive_group.h"
+#include "archive_topn.h"
 
 #include "access/stratnum.h"
 #include "access/attmap.h"
@@ -2391,6 +2392,8 @@ rewrite_groups(Query *q)
 static PlannedStmt *
 archive_planner(Query *parse, const char *text, int options, ParamListInfo params)
 {
+    int topn = 0;
+
     if ((enable_archive_stats || enable_projection || enable_device_index) &&
         parse->commandType == CMD_SELECT &&
         parse->jointree &&
@@ -2411,12 +2414,16 @@ archive_planner(Query *parse, const char *text, int options, ParamListInfo param
                  IsA(linitial_node(TargetEntry, candidate->targetList)->expr, Aggref) &&
                  ((Aggref *) linitial_node(TargetEntry, candidate->targetList)->expr)->aggdistinct)))
             {
-                Query *trial = copyObject(candidate);
-
-                if (rewrite_groups(trial))
+                topn = sc_topn_limit(candidate);
+                if (!topn)
                 {
-                    parse = trial;
-                    goto planned;
+                    Query *trial = copyObject(candidate);
+
+                    if (rewrite_groups(trial))
+                    {
+                        parse = trial;
+                        goto planned;
+                    }
                 }
             }
             defer_group_means(candidate);
@@ -2438,6 +2445,8 @@ archive_planner(Query *parse, const char *text, int options, ParamListInfo param
         }
     }
 planned:
+    if (topn)
+        return sc_plan_topn(previous_planner, parse, text, options, params, topn);
     if (previous_planner)
         return previous_planner(parse, text, options, params);
     return standard_planner(parse, text, options, params);
@@ -2512,6 +2521,7 @@ _PG_init(void)
                              NULL, &enable_archive_stats, true, PGC_USERSET,
                              0, NULL, NULL, NULL);
     sc_init_columns();
+    sc_init_topn();
     DefineCustomBoolVariable("sensor_compress.enable_archive_text_reuse",
                              "Reuse repeated built-in text computations within a grouped query.",
                              NULL, &enable_text_reuse, true, PGC_USERSET, 0, NULL, NULL, NULL);
