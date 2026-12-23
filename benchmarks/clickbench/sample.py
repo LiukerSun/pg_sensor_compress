@@ -304,6 +304,8 @@ def query_trial(index, sessions, statements, rounds):
             elapsed, output = sessions[mode].measure(statements[mode])
             hashes[mode].append(hashlib.sha256(output).hexdigest())
             if trial == 0:
+                if index == 33:
+                    result.setdefault("limited_output", {})[mode] = output.decode()
                 result["first_ms"][mode] = elapsed
                 result["result_rows"][mode] = sum(1 for _ in csv.reader(io.StringIO(output.decode())))
                 result["result_bytes"][mode] = len(output)
@@ -329,6 +331,32 @@ def projections():
         order = "EventTime" if width == 1 else "EventTime, UserID, WatchID"
         yield (f"SELECT {cols} FROM hits WHERE EventTime >= '2013-07-15 00:00:00' "
                f"AND EventTime < '2013-07-15 01:00:00' ORDER BY {order};")
+
+
+def verify_group_limit(q, sessions, original):
+    """Q33 has one count per key on this sample. Check both LIMIT and every group."""
+    suffix = " ORDER BY c DESC LIMIT 10;"
+    if not original.endswith(suffix) or not q["stable"]:
+        raise ValueError("Unexpected or unstable Q33")
+    # Retain a LIMIT so the same grouped final projection remains eligible.
+    sql = original[:-len(suffix)] + f" ORDER BY c DESC, WatchID, ClientIP LIMIT {ROWS};"
+    full = sessions["plain"].execute(sql)
+    rows = full.decode().splitlines()
+    ranks = {row: i for i, row in enumerate(rows)}
+    keys = [row.split(",")[:3] for row in rows]
+    if (len(rows) != ROWS or len({tuple(k[:2]) for k in keys}) != ROWS
+            or any(k[2] != "1" for k in keys)):
+        raise ValueError("Q33 no longer has the expected all-tied groups")
+    q.update(all_groups=ROWS, all_groups_sha256={}, limited_ranks={})
+    for mode, session in sessions.items():
+        result = full if mode == "plain" else session.execute(sql.replace(" FROM hits", " FROM hits_all"))
+        if result != full:
+            raise ValueError(f"Q33 {mode} grouped values differ")
+        q["all_groups_sha256"][mode] = hashlib.sha256(result).hexdigest()
+        limited = q["limited_output"][mode].splitlines()
+        if len(limited) != 10 or len(set(limited)) != 10 or any(row not in ranks for row in limited):
+            raise ValueError(f"Invalid Q33 {mode} LIMIT members")
+        q["limited_ranks"][mode] = [ranks[row] for row in limited]
 
 
 def benchmark(report, sessions, lines, rounds, reference):
@@ -392,8 +420,10 @@ def benchmark(report, sessions, lines, rounds, reference):
         if q["stats_plan"] and not (q["stable"] and same and q["plain_on_equal"]):
             raise ValueError(f"Aggregate result mismatch at Q{i}")
         if "demand" in sessions and (not q["stable"] or
-                (i != 31 and not (q["plain_on_equal"] and same and q["demand_on_equal"]))):
+                (i not in (31, 33) and not (q["plain_on_equal"] and same and q["demand_on_equal"]))):
             raise ValueError(f"Archive policy comparison failed at Q{i}")
+    if report["suite"] == "clickbench":
+        verify_group_limit(report["queries"][32], sessions, lines[32])
     fast = {q["id"] for q in report["queries"] if q["stats_plan"]}
     if report["suite"] == "clickbench" and report["toggle"] == STATS and not {1, 3, 4, 7}.issubset(fast):
         raise ValueError("Expected aggregate fast paths missing")
@@ -448,7 +478,7 @@ def profile_scans(report, sessions, lines):
             raise ValueError(f"Q29 {mode} grouped result mismatch")
         keys["group_sha256"][mode] = hashlib.sha256(result).hexdigest()
         conn.execute("SET sensor_compress.enable_archive_timing=on;")
-        for number in SCAN_QUERIES + INTEGER_FILTER_QUERIES + TEXT_EXPRESSION_QUERIES:
+        for number in SCAN_QUERIES + INTEGER_FILTER_QUERIES + TEXT_EXPRESSION_QUERIES + (16, 36):
             query = report["queries"][number - 1]
             sql = lines[number - 1].replace(" FROM hits", " FROM hits_all")
             conn.execute("SELECT sensor_compress.archive_metrics(true);")

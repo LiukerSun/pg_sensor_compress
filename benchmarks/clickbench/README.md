@@ -1,12 +1,12 @@
 # ClickBench 复现手册
 
-[1.8.7 实测](../../docs/1.8.7/benchmarks/README.md) · [1.8.6 实测](../../docs/1.8.6/benchmarks/README.md) · [1.8.5 实测](../../docs/1.8.5/benchmarks/README.md) · [1.8.4 实测](../../docs/1.8.4/benchmarks/README.md) · [1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
+[1.8.8 实测](../../docs/1.8.8/benchmarks/README.md) · [1.8.7 实测](../../docs/1.8.7/benchmarks/README.md) · [1.8.6 实测](../../docs/1.8.6/benchmarks/README.md) · [1.8.5 实测](../../docs/1.8.5/benchmarks/README.md) · [1.8.4 实测](../../docs/1.8.4/benchmarks/README.md) · [1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
 ## GitHub Actions 手动运行
 
 [ClickBench 工作流](../../.github/workflows/clickbench.yml)进入默认分支后，打开 **Actions → ClickBench → Run workflow**，选择待测分支。普通 PR、推送和发版不会启动基准。工作流只需要仓库读取权限，在 GitHub 托管的 Linux 运行器上创建临时 PostgreSQL 18 容器。无需云服务器、数据库密码或业务快照。
 
-每次用待测提交生成并安装 Debian 包，核对固定输入的 SHA-256。默认不勾选 soak。取 10 万行、105 列样本，执行全部 43 条查询。每组保持独立会话，关闭并行，先预热一次，再交错计时九轮。工作流比较原生 PG、关闭统计读取、默认预计算和按需计算。关闭和开启统计读取的两组共用一份预计算归档。按需组使用独立数据库，归档时不生成列统计，查询优化保持开启。Q31 的 LIMIT 边界存在并列，额外核对全部有序分组。
+每次用待测提交生成并安装 Debian 包，核对固定输入的 SHA-256。默认不勾选 soak。取 10 万行、105 列样本，执行全部 43 条查询。每组保持独立会话，关闭并行，先预热一次，再交错计时九轮。工作流比较原生 PG、关闭统计读取、默认预计算和按需计算。关闭和开启统计读取的两组共用一份预计算归档。按需组使用独立数据库，归档时不生成列统计，查询优化保持开启。Q31 和 Q33 的 LIMIT 边界存在并列，额外核对全部有序分组。
 
 勾选 **soak** 只执行四连接连续两小时验证。它要求每轮起点间隔小于 4 秒，检查点累计时钟偏差不超过 2 秒，成功后在产物中保存 rotation/soak.json 和 SHA256SUMS。退出码非零或只有中断检查点时不计为通过。该项独立于普通 43 条查询，运行上限为 160 分钟。
 
@@ -29,14 +29,14 @@ cd "$work"
 sample="$src/benchmarks/clickbench/sample.py"
 python3 "$sample" --prepare
 python3 "$sample" --suite clickbench --rounds 9 --serial --include-on-demand --profile-scans \
-    --candidate-version 1.8.7 --output sample.json
+    --candidate-version 1.8.8 --output sample.json
 ```
 
 脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。
 
 `--include-on-demand` 要求两份归档的块范围、行数和压缩内容摘要相同。计时后复查 Q1、Q3、Q4、Q7 的列读取。四组共 1,548 次计时和 172 次首次访问。复算报告会检查每组结果、统计字节和解码计数。验证旧版时去掉 `--include-on-demand` 和 `--profile-scans` 并传入对应版本。
 
-`--profile-scans` 在所有正式计时结束后，回放 ClickBench Q2、Q5、Q6、Q8、Q11、Q13、Q17～Q19、Q21～Q25、Q28、Q29、Q31、Q33、Q34、Q35、Q39、Q41 各一次。计时阶段关闭解码缓存和内部计时，回放阶段开启内部计时并复核结果摘要。默认组和按需组的列计数及分阶段耗时保存在各查询的 `scan_metrics` 中。用 `--compare` 比较 1.8.4 与 1.8.5 时还会检查两版压缩块的摘要并记录旧版计数。1.8.1 新增的 `columns.*.in_place` 统计复用解压缓冲区的文本值数。
+`--profile-scans` 在所有正式计时结束后，回放 ClickBench Q2、Q5、Q6、Q8、Q11、Q13、Q16～Q19、Q21～Q25、Q28、Q29、Q31、Q33～Q36、Q39、Q41 各一次。计时阶段关闭解码缓存和内部计时，回放阶段开启内部计时并复核结果摘要。默认组和按需组的列计数及分阶段耗时保存在各查询的 `scan_metrics` 中。用 `--compare` 比较 1.8.4 与 1.8.5 时还会检查两版压缩块的摘要并记录旧版计数。1.8.1 新增的 `columns.*.in_place` 统计复用解压缓冲区的文本值数。
 
 在版本对照和四组对照中，`--profile-scans` 还会复核 Q1、Q3、Q4、Q7、Q30，并对 Q3、Q4、Q30 单独执行 `EXPLAIN (ANALYZE, BUFFERS, TIMING ON, FORMAT JSON)`。该次执行的读取计数和节点计划分别保存在 `aggregate_metrics` 和 `aggregate_plans`。1.8.2 的 `summarized_rows` 记录在读取器内汇总的输入行数，`timing_ns.aggregate` 记录块内整数汇总用时。Q19、Q33、Q28、Q29 的独立执行计划包含 SERIALIZE TEXT，前两条保存在 `group_plans`，后两条保存在 `text_plans`。1.8.5 的 `columns.*.dense` 记录整列定宽还原的值数。节点时间包含子节点，不与读取阶段重复相加。1.8.7 另对 Q29 去掉 HAVING 后的全部分组按键排序，逐字节比对原生结果，保存行数和摘要。
 
@@ -100,6 +100,25 @@ python3 "$sample" --compare "$work/baseline" --candidate-dir "$work/candidate" \
 第一轮保留默认预计算。第二轮的 `--compare-on-demand` 要求 `--compare` 和 `--profile-scans`，两版均按需计算，确认两侧未存储列统计且压缩块摘要相同。两轮都记录各自的原生 PG 基线。四组统计策略对照另用上面的 `--include-on-demand` 命令，复现 1.8.5 本地报告时加 `--candidate-dir "$work/candidate"`。每轮都用独立输出文件。
 
 脚本只在创建扩展的连接设置 `extension_control_path`。记录实际 `extversion` 和 C 函数的 `probin`，并校验独立目录中的模块绝对路径和 SHA-256。可对同一 SQL 版本的不同模块做比较。仅在候选构建使用旧式行数组载荷时加 `--profile-decoder`，单独预热并测量解压字节、还原数组、逐行计数三条累计耗时，结果在 `decoder_ms`。
+
+### 复现 1.8.8 对照
+
+使用前面的 `build_archive_module` 函数和已准备好固定样本的工作目录，`HEAD` 为提交后的 1.8.8 源码。确保 PostgreSQL 服务账户可读取两个模块。在独立实例上按顺序运行。
+
+```bash
+build_archive_module v1.8.7 "$work/base187"
+build_archive_module HEAD "$work/build188"
+args=(--candidate-dir "$work/build188" --candidate-version 1.8.8 --suite clickbench --rounds 9 --serial --profile-scans)
+base=(--compare "$work/base187" --baseline-version 1.8.7)
+python3 -B "$sample" "${args[@]}" --include-on-demand --output click.json
+python3 -B "$sample" "${args[@]}" "${base[@]}" --output compare.json
+python3 -B "$sample" "${args[@]}" "${base[@]}" --compare-on-demand --output demand.json
+python3 -B "$src/benchmarks/clickbench/archive_pair.py" --previous "$work/base187" --candidate "$work/build188" --output archive.json
+```
+
+Q33 保留原始 `ORDER BY c DESC LIMIT 10` 和输出摘要。固定样本有 100,000 个分组，每组计数为 1。计时后增加分组键作为次序，取上限 100,000，逐字节核对每一组。同时检查每个计时组的十个成员互异且都能在原表完整结果中找到。首轮输出和对应位置分别保存在 `limited_output` 和 `limited_ranks`，正式九轮摘要必须稳定。若数据分布改变则中止核对。
+
+`archive_pair.py` 使用相同 ClickBench 输入和默认策略，两个独立数据库每轮交换写入顺序。每次重新导入 10 万行，开启内部计时，记录单次 `compress_expired` 调用和 WAL 变化。四轮逐次核对压缩块、统计和完整行摘要。详情见[报告](../../docs/1.8.8/benchmarks/README.md)。
 
 ### 复现 1.8.7 对照
 

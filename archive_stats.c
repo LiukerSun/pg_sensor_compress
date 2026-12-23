@@ -38,6 +38,7 @@
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
+#include "utils/numeric.h"
 #include "utils/typcache.h"
 
 static planner_hook_type previous_planner;
@@ -1235,6 +1236,45 @@ reuse_text_call(Node *node)
         fn->funcid = helper;
 }
 
+/* Leave expressions and overloads alone. Only a direct length(text)
+ * inside an ordinary aggregate over a column of the matched view qualifies. */
+static void
+group_text_length(TargetEntry *te)
+{
+    Oid type = TEXTOID;
+    Oid helper;
+    Aggref *agg;
+    Expr *arg;
+    FuncExpr *fn;
+    Node *input;
+
+    if (!IsA(te->expr, Aggref))
+        return;
+    agg = (Aggref *) te->expr;
+    if (!plain_aggregate(agg) || list_length(agg->args) != 1 ||
+        (agg->aggfnoid != F_AVG_INT4 && agg->aggfnoid != F_SUM_INT4 &&
+         agg->aggfnoid != F_MIN_INT4 && agg->aggfnoid != F_MAX_INT4))
+        return;
+    arg = linitial_node(TargetEntry, agg->args)->expr;
+    if (!IsA(arg, FuncExpr))
+        return;
+    fn = (FuncExpr *) arg;
+    if (fn->funcid != F_LENGTH_TEXT && fn->funcid != F_CHAR_LENGTH_TEXT &&
+        fn->funcid != F_CHARACTER_LENGTH_TEXT)
+        return;
+    input = text_arg(linitial(fn->args));
+    if (!IsA(input, Var) || ((Var *) input)->varno != 1 ||
+        ((Var *) input)->varlevelsup || ((Var *) input)->varattno <= 0)
+        return;
+    helper = LookupFuncName(list_make2(makeString("sensor_compress"),
+                                       makeString("_archive_length")), 1, &type, true);
+    if (OidIsValid(helper) &&
+        getExtensionOfObject(ProcedureRelationId, helper) == get_extension_oid("sensor_compress", true) &&
+        object_aclcheck(ProcedureRelationId, fn->funcid, GetUserId(), ACL_EXECUTE) == ACLCHECK_OK &&
+        object_aclcheck(ProcedureRelationId, helper, GetUserId(), ACL_EXECUTE) == ACLCHECK_OK)
+        fn->funcid = helper;
+}
+
 static void
 reuse_group_text(Query *q)
 {
@@ -1251,7 +1291,75 @@ reuse_group_text(Query *q)
         return;
     foreach(lc, group->groupexprs)
         reuse_text_call(lfirst(lc));
+    foreach(lc, q->targetList)
+        group_text_length(lfirst_node(TargetEntry, lc));
 #endif
+}
+
+/* Like int8_avg, divide the exact integer sum by the non-null count.
+ * Keeping the numeric projection outside the transitions lets PostgreSQL
+ * evaluate it after a bounded sort. No per-group int8[] is needed. */
+PG_FUNCTION_INFO_V1(sc_group_mean);
+
+Datum
+sc_group_mean(PG_FUNCTION_ARGS)
+{
+    int64 n = PG_GETARG_INT64(1);
+
+    if (n == 0)
+        PG_RETURN_NULL();
+    PG_RETURN_NUMERIC(numeric_div_opt_error(int64_to_numeric(PG_GETARG_INT64(0)),
+                                            int64_to_numeric(n), NULL));
+}
+
+static void
+defer_group_means(Query *q)
+{
+    Oid types[] = {INT8OID, INT8OID};
+    Oid helper;
+    ListCell *lc;
+
+    if (!enable_archive_stats || !q->groupClause || !q->hasAggs ||
+        !q->sortClause || !q->limitCount || q->groupingSets || q->havingQual ||
+        q->hasWindowFuncs || q->hasSubLinks || q->hasTargetSRFs || q->hasRowSecurity ||
+        q->distinctClause || q->cteList)
+        return;
+
+    helper = LookupFuncName(list_make2(makeString("sensor_compress"),
+                                       makeString("_group_mean")), 2, types, true);
+    if (!OidIsValid(helper) ||
+        getExtensionOfObject(ProcedureRelationId, helper) != get_extension_oid("sensor_compress", true) ||
+        object_aclcheck(ProcedureRelationId, helper, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK ||
+        object_aclcheck(ProcedureRelationId, F_COUNT_ANY, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+        return;
+
+    foreach(lc, q->targetList)
+    {
+        TargetEntry *te = lfirst_node(TargetEntry, lc);
+        Aggref *agg;
+        Expr *input;
+        Oid sum;
+
+        /* Do not change sort keys, evaluate expressions twice, or replace
+         * a user aggregate, FILTER, DISTINCT or ordered aggregate. */
+        if (te->resjunk || te->ressortgroupref || !IsA(te->expr, Aggref))
+            continue;
+        agg = (Aggref *) te->expr;
+        if ((agg->aggfnoid != F_AVG_INT2 && agg->aggfnoid != F_AVG_INT4) ||
+            !plain_aggregate(agg) || list_length(agg->args) != 1)
+            continue;
+        input = linitial_node(TargetEntry, agg->args)->expr;
+        if (!IsA(input, Var) || ((Var *) input)->varno != 1 ||
+            ((Var *) input)->varlevelsup || ((Var *) input)->varattno <= 0)
+            continue;
+        sum = agg->aggfnoid == F_AVG_INT2 ? F_SUM_INT2 : F_SUM_INT4;
+        if (object_aclcheck(ProcedureRelationId, agg->aggfnoid, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK ||
+            object_aclcheck(ProcedureRelationId, sum, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+            continue;
+        te->expr = call2(helper, NUMERICOID,
+                         aggregate(agg, sum, INT8OID, copyObject(input)),
+                         aggregate(agg, F_COUNT_ANY, INT8OID, copyObject(input)));
+    }
 }
 
 /* Keep the actual operand, including an implicit varchar-to-text cast,
@@ -1880,6 +1988,7 @@ archive_planner(Query *parse, const char *text, int options, ParamListInfo param
         if (match_archive(candidate, &a))
         {
             reuse_group_text(candidate);
+            defer_group_means(candidate);
             project_columns(candidate, &a);
             if (!(enable_archive_stats && candidate->hasAggs && simple_select(candidate) &&
                   rewrite_aggregates(candidate, a)))
