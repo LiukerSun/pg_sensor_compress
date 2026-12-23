@@ -9,7 +9,7 @@ from statistics import median
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
-from clickbench.sample import (HASHES, INTEGER_FILTER_QUERIES, REV, ROWS,
+from clickbench.sample import (GROUP_KEYS, HASHES, INTEGER_FILTER_QUERIES, REV, ROWS,
                               SCAN_QUERIES, STATS, TEXT_EXPRESSION_QUERIES)
 from process_memory import simultaneous_peak
 
@@ -112,24 +112,110 @@ def verify_integer_filters(data):
                   f"Q{number} unexpected {mode} integer filtering")
 
 
+# Pinned PostgreSQL sample. (qualifying rows, local states, fields per
+# state, source attributes, folded repetitions, complete global groups).
+BLOCK_GROUPS = {
+    5:  (ROWS, 7268, 1, {10}, 0, None),
+    6:  (ROWS, 4258, 1, {40}, 88858, None),
+    9:  (ROWS, 7275, 2, {9, 10}, 0, 403),
+    10: (ROWS, 7275, 6, {9, 10, 21, 41}, 0, 403),
+    11: (2193, 176, 2, {10, 35}, 0, 6),
+    12: (2193, 176, 3, {10, 34, 35}, 0, 16),
+    13: (13005, 4236, 2, {40}, 6625, 3643),
+    14: (13005, 4932, 2, {10, 40}, 0, 3643),
+    15: (13005, 4398, 3, {39, 40}, 0, 3798),
+    16: (ROWS, 7268, 2, {10}, 0, 7248),
+    17: (ROWS, 10442, 3, {10, 40}, 0, 10421),
+    18: (ROWS, 10442, 3, {10, 40}, 0, 10421),
+    19: (ROWS, 32183, 4, {5, 10, 40}, 0, 32144),
+    28: (99823, 24, 4, {7, 14}, 0, 3),
+    29: (96947, 2226, 5, {15}, 51871, 1358),
+    34: (ROWS, 28539, 2, {14}, 52569, 18180),
+    35: (ROWS, 28539, 2, {14}, 52569, 18180),
+}
+
+
+def verify_block_groups(data, arms):
+    modes = {"on"} | ({"demand", "previous"} & data.keys())
+    blocks = data["archive"]["blocks"]
+    check(blocks == 22 and set(BLOCK_GROUPS) == {5, 6, *GROUP_KEYS}, "Unexpected block workload")
+    for number, (rows, states, width, columns, repeats, groups) in BLOCK_GROUPS.items():
+        q = data["queries"][number-1]
+        if groups is not None:
+            hashes = q.get("complete_sha256", {})
+            check(q.get("complete_rows") == groups and set(hashes) == set(arms)
+                  and len(set(hashes.values())) == 1 and re.fullmatch("[0-9a-f]{64}", hashes["plain"]),
+                  f"Q{number} incomplete group comparison")
+        plans, scans = q.get("group_plans", {}), q.get("scan_metrics", {})
+        check(set(plans) == set(scans) == modes, f"Q{number} missing group replay")
+        for mode in modes - {"previous"}:
+            plan, m = plans[mode]["Plan"], scans[mode]
+            check(any(n.get("Function Name") == "_archive_group" for n in plan_nodes(plan))
+                  and any(n.get("Node Type") == "Aggregate" for n in plan_nodes(plan)),
+                  f"Q{number} missing {mode} local or final grouping")
+            check(m["blocks"] == m["projected_blocks"] == m.get("group_blocks") == blocks
+                  and m.get("group_input_rows") == rows
+                  and m.get("group_output_rows") == m["emitted_rows"] == states
+                  and m["emitted_fields"] == states * width and m["timing_ns"]["aggregate"] > 0
+                  and set(m["columns"]) == set(map(str, columns))
+                  and all(c["requests"] == c["decoded"] == blocks and c["restored"] == ROWS
+                          for c in m["columns"].values()), f"Q{number} invalid {mode} partial states")
+            distinct = number in (5, 6, 9, 10, 11, 12, 14)
+            check(m.get("group_distinct_blocks") == (blocks if distinct else 0)
+                  and m.get("group_repeated_rows") == repeats
+                  and 0 < m.get("group_peak_bytes", 0) <= 512 * 1024
+                  and not any(m.get(k, -1) for k in ("hits", "cache_copy_bytes", "cache_admissions",
+                      "group_legacy_rows", "group_budget_stops", "group_high_cardinality",
+                      "group_passthrough_rows")), f"Q{number} unexpected {mode} group path")
+            if number in (6, 34, 35):
+                check(m.get("dense_text_reuses") == repeats, f"Q{number} missing text reuse")
+            if number == 29:
+                check(m.get("group_regex_rows") == m["regexp_calls"] == rows - repeats
+                      and 0 < m["regexp_prefix_hits"] <= m["regexp_hits"] < m["regexp_calls"]
+                      and m["regexp_prefix_hits"] <= m["regexp_prefix_keys"] <= m["regexp_calls"]
+                      and 0 < m["text_allocated_bytes"] <= 132 * 1024 and m["timing_ns"]["regexp"] > 0
+                      and q["group_sha256"][mode] == q["complete_sha256"][mode],
+                      "Invalid fused Q29 expression counters")
+
+    probe = data.get("high_cardinality", {})
+    check(probe.get("rows") == ROWS and set(probe) == {"rows", "plain"} | (modes - {"previous"}),
+          "Missing high-cardinality replay")
+    for mode in modes - {"previous"}:
+        m = probe[mode]["metrics"]
+        check(probe[mode]["sha256"] == probe["plain"] and
+              m.get("group_high_cardinality") == m.get("group_blocks") == blocks
+              and m.get("group_input_rows") == m.get("group_output_rows") == ROWS
+              and m.get("group_passthrough_rows") == ROWS - 128 * blocks
+              and m.get("group_budget_stops") == m["hits"] == 0
+              and 0 < m.get("group_peak_bytes", 0) <= 512 * 1024,
+              f"Invalid {mode} high-cardinality fallback")
+
+
 def verify_text_expressions(data):
     modes = {"on"} | ({"demand", "previous"} & data.keys())
     for number in TEXT_EXPRESSION_QUERIES:
         q = data["queries"][number-1]
         plans, scans = q.get("text_plans", {}), q.get("scan_metrics", {})
         check(set(plans) == set(scans) == modes, f"Q{number} missing text replay")
-        if number == 29 and data["archive"]["version"] in ("1.8.7", "1.8.8"):
+        if number == 29 and data["archive"]["version"] in ("1.8.7", "1.8.8", "1.8.9"):
             hashes = q.get("group_sha256", {})
             check(q.get("group_rows") == 1358 and set(hashes) == modes | {"plain"}
                   and len(set(hashes.values())) == 1, "Q29 grouped output differs")
         for mode, m in scans.items():
+            version = data["archive" if mode == "on" else mode]["version"]
+            if version == "1.8.9":
+                plan = plans[mode].get("Plan", {})
+                check(plan.get("Actual Rows") == 0 and any(
+                    node.get("Node Type") == "Aggregate" and "sum(" in node.get("Filter", "")
+                    and node.get("Rows Removed by Filter") == q.get("complete_rows")
+                    for node in plan_nodes(plan)), f"Q{number} missing final HAVING")
+                continue
             rows = 96947 if number == 29 else 99823
             check(m["blocks"] == m["filter_blocks"] == data["archive"]["blocks"]
                   and m["hits"] == 0 and m["filter_input_rows"] == ROWS
                   and m["filter_output_rows"] == m["emitted_rows"] == rows
                   and set(m["columns"]) == ({"15"} if number == 29 else {"7", "14"}),
                   f"Q{number} invalid {mode} input")
-            version = data["archive" if mode == "on" else mode]["version"]
             if version in ("1.8.7", "1.8.8"):
                 check(m["fast_output_rows"] == rows and m["dense_text_rows"] == ROWS,
                       f"Q{number} incomplete dense text scan")
@@ -162,13 +248,13 @@ def verify_scans(data):
               21: 1, 22: 2, 23: 4, 24: 105, 25: 2, 31: 5, 33: 4, 34: 1, 35: 1}
     # Non-null columns used only after the predicate, in source column order.
     late = {11: ("10",), 23: ("10",), 25: ("5",), 31: ("8", "16", "21", "39")}
-    adaptive = data["archive"]["version"] == "1.8.8"
+    adaptive = data["archive"]["version"] in ("1.8.8", "1.8.9")
     numbers = SCAN_QUERIES_180 if legacy else SCAN_QUERIES
     if adaptive:
         numbers += (16, 36)
         widths.update({16: 1, 36: 1})
     for number in numbers:
-        if number == 33 and data["archive"]["version"] not in ("1.8.7", "1.8.8"):
+        if number == 33 and data["archive"]["version"] not in ("1.8.7", "1.8.8", "1.8.9"):
             continue
         samples = data["queries"][number - 1].get("scan_metrics", {})
         check(set(samples) == modes, f"Q{number} missing scan metrics")
@@ -179,9 +265,9 @@ def verify_scans(data):
                   all(m["timing_ns"][phase] >= 0 for phase in
                       ("slice", "decompress", "restore", "filter", "emit")),
                   f"Q{number} invalid {mode} scan counters")
-            if mode == "previous":
+            if mode == "previous" or (data["archive"]["version"] == "1.8.9" and number in BLOCK_GROUPS):
                 continue
-            if data["archive"]["version"] in ("1.8.5", "1.8.6", "1.8.7", "1.8.8"):
+            if data["archive"]["version"] in ("1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9"):
                 check(not any(m.get(k, -1) for k in ("cache_copy_bytes", "cache_admissions",
                       "admission_skips", "admission_probes", "admission_reuses", "skipped_copy_bytes")),
                       f"Q{number} cache used during uncached replay")
@@ -197,7 +283,7 @@ def verify_scans(data):
             check(m["projected_blocks"] == blocks and
                   m["emitted_fields"] == rows * widths[number],
                   f"Q{number} unexpected {mode} projection")
-            if data["archive"]["version"] in ("1.8.7", "1.8.8") and number in (19, 33):
+            if data["archive"]["version"] in ("1.8.7", "1.8.8", "1.8.9") and number in (19, 33):
                 check(m["fast_output_rows"] == rows == ROWS and
                       m["dense_text_rows"] == (ROWS if number == 19 else 0)
                       and set(columns) == ({"5", "10", "40"} if number == 19 else {"1", "8", "16", "21"}),
@@ -340,11 +426,13 @@ def render(data, commit):
     check(not compare_demand or scans, "Missing on-demand diagnostic replay")
     if scans:
         verify_scans(data)
-    profiled = scans and (data["archive"]["version"] in ("1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8") or plans)
-    shifted = profiled and data["archive"]["version"] in ("1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8")
+        if data["archive"]["version"] == "1.8.9":
+            verify_block_groups(data, arms)
+    profiled = scans and (data["archive"]["version"] in ("1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9") or plans)
+    shifted = profiled and data["archive"]["version"] in ("1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9")
     if shifted:
         verify_integer_filters(data)
-        if data["archive"]["version"] in ("1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8"):
+        if data["archive"]["version"] in ("1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9"):
             verify_text_expressions(data)
     totals = {arm: 0.0 for arm in arms}
     lines = []
@@ -353,7 +441,7 @@ def render(data, commit):
         check(query["stable"], f"Q{number} changed between rounds")
         # With the smaller transition state, Q33 can return other tied keys.
         # Require both the actual LIMIT output and every ordered group.
-        tied = number == 33 and data["archive"]["version"] == "1.8.8"
+        tied = number == 33 and data["archive"]["version"] in ("1.8.8", "1.8.9")
         if tied:
             verify_limited_members(query, arms)
         hashes = query.get("all_groups_sha256" if number == 31 or tied else "result_sha256", {})
@@ -412,7 +500,7 @@ def render(data, commit):
         *lines, "",
         "Q31 retains the original timed LIMIT. Verification compares all groups to handle ties.",
         *(["Q33 also checks all 100,000 groups and the ten returned members per arm."]
-          if version == "1.8.8" else []),
+          if version in ("1.8.8", "1.8.9") else []),
         "This development sample is separate from the official full-dataset leaderboard.",
         "",
     ])

@@ -70,6 +70,9 @@ WIDTHS = (1, 3, 10, 105)
 SCAN_QUERIES = (5, 6, 11, 13, 17, 18, 19, 21, 22, 23, 24, 25, 31, 33, 34, 35)
 INTEGER_FILTER_QUERIES = (2, 8, 39, 41)
 TEXT_EXPRESSION_QUERIES = (28, 29)
+# Leading group columns for an ordered replay without HAVING or LIMIT.
+GROUP_KEYS = {9: 1, 10: 1, 11: 1, 12: 2, 13: 1, 14: 1, 15: 2, 16: 1,
+              17: 2, 18: 2, 19: 3, 28: 1, 29: 1, 34: 1, 35: 2}
 
 
 def psql(db, sql):
@@ -460,8 +463,47 @@ def profile_aggregates(report, sessions, lines, timing):
             q.setdefault("aggregate_metrics", {})[mode] = json_field(conn, reset)
 
 
+def verify_block_groups(report, sessions, lines):
+    """Check every key and aggregate, independent of top-N ties and empty HAVING."""
+    for number, width in GROUP_KEYS.items():
+        sql = re.split(r" HAVING | ORDER BY | LIMIT ", lines[number - 1], maxsplit=1)[0]
+        if " GROUP BY " not in sql:
+            raise ValueError(f"Unexpected Q{number} shape")
+        sql += " ORDER BY " + ",".join(map(str, range(1, width + 1))) + ";"
+        native = sessions["plain"].execute(sql)
+        rows = sum(1 for _ in csv.reader(io.StringIO(native.decode())))
+        hashes = {"plain": hashlib.sha256(native).hexdigest()}
+        for mode, conn in sessions.items():
+            if mode != "plain":
+                result = conn.execute(sql.replace(" FROM hits", " FROM hits_all"))
+                if result != native:
+                    raise ValueError(f"Q{number} {mode} full groups differ")
+                hashes[mode] = hashlib.sha256(result).hexdigest()
+        report["queries"][number-1].update(complete_rows=rows, complete_sha256=hashes)
+
+    # Q33's mixed SUM and AVG keep the deferred-mean plan. Replay just the
+    # same keys and COUNT outside timing to exercise the runtime bailout.
+    sql = "SELECT WatchID, ClientIP, count(*) FROM hits GROUP BY 1,2 ORDER BY 1,2;"
+    native = sessions["plain"].execute(sql)
+    check = {"rows": len(native.splitlines()), "plain": hashlib.sha256(native).hexdigest()}
+    for mode in ("on", "demand"):
+        if mode not in sessions:
+            continue
+        conn = sessions[mode]
+        conn.execute("SELECT sensor_compress.archive_metrics(true);")
+        result = conn.execute(sql.replace(" FROM hits", " FROM hits_all"))
+        if result != native:
+            raise ValueError(f"Q33 {mode} count-only groups differ")
+        check[mode] = {"sha256": hashlib.sha256(result).hexdigest(),
+                       "metrics": json_field(conn, "SELECT sensor_compress.archive_metrics(true);")}
+    report["high_cardinality"] = check
+
+
 def profile_scans(report, sessions, lines):
     """Replay the same pinned statements after timing, without changing the measured GUCs."""
+    grouped_reader = report["archive"]["version"] == "1.8.9"
+    if grouped_reader:
+        verify_block_groups(report, sessions, lines)
     # The pinned Q29 HAVING rejects every group. Check the keys and all
     # aggregates without HAVING as well, outside the timed workload.
     grouped = lines[28].split(" HAVING ", 1)[0] + " ORDER BY 1;"
@@ -478,7 +520,8 @@ def profile_scans(report, sessions, lines):
             raise ValueError(f"Q29 {mode} grouped result mismatch")
         keys["group_sha256"][mode] = hashlib.sha256(result).hexdigest()
         conn.execute("SET sensor_compress.enable_archive_timing=on;")
-        for number in SCAN_QUERIES + INTEGER_FILTER_QUERIES + TEXT_EXPRESSION_QUERIES + (16, 36):
+        replay = SCAN_QUERIES + INTEGER_FILTER_QUERIES + TEXT_EXPRESSION_QUERIES + (16, 36)
+        for number in replay + ((9, 10, 12, 14, 15) if grouped_reader else ()):
             query = report["queries"][number - 1]
             sql = lines[number - 1].replace(" FROM hits", " FROM hits_all")
             conn.execute("SELECT sensor_compress.archive_metrics(true);")
@@ -487,7 +530,7 @@ def profile_scans(report, sessions, lines):
                 raise ValueError(f"Q{number} {mode} result changed during scan replay")
             query.setdefault("scan_metrics", {})[mode] = json_field(
                 conn, "SELECT sensor_compress.archive_metrics(true);")
-            if number in (19, 33):
+            if number in (19, 33) or (grouped_reader and number in (5, 6, *GROUP_KEYS)):
                 query.setdefault("group_plans", {})[mode] = json_field(
                     conn, "EXPLAIN (ANALYZE, VERBOSE, BUFFERS, SERIALIZE TEXT, FORMAT JSON) " + sql)[0]
             if number in TEXT_EXPRESSION_QUERIES:

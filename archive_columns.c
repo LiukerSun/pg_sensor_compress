@@ -33,6 +33,7 @@
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
 #include "codec.h"
+#include "archive_group.h"
 
 PG_FUNCTION_INFO_V1(sc_columnar_supported);
 PG_FUNCTION_INFO_V1(sc_binary_size);
@@ -41,6 +42,7 @@ PG_FUNCTION_INFO_V1(sc_verify_columns);
 PG_FUNCTION_INFO_V1(sc_integer_stats);
 PG_FUNCTION_INFO_V1(sc_archive_rows);
 PG_FUNCTION_INFO_V1(sc_archive_project);
+PG_FUNCTION_INFO_V1(sc_archive_group);
 PG_FUNCTION_INFO_V1(sc_archive_aggregate_rows);
 PG_FUNCTION_INFO_V1(sc_archive_integer_totals);
 PG_FUNCTION_INFO_V1(sc_archive_key);
@@ -70,7 +72,7 @@ typedef struct
 
 typedef struct
 {
-    uint64 trials, saved, fast_rows, dense_text;
+    uint64 trials, saved, fast_rows, dense_text, dense_reuses;
     uint64 single_rows, literal_rows, literal_reuses, verified_rows, stats_rows;
     uint64 verify_ns, stats_ns;
     uint64 blocks, headers, legacy, full, placeholders, external;
@@ -1164,6 +1166,7 @@ assign_budget(int kb, void *extra)
 void
 sc_init_columns(void)
 {
+    sc_init_groups();
     dlist_init(&lru);
     for (int i = 0; i < BUCKETS; ++i)
         dlist_init(&buckets[i]);
@@ -1427,6 +1430,8 @@ decode_text(Vector *v, StringInfo src, int *in_place)
 {
     char *p = src->data + src->cursor;
     char *end = src->data + src->len;
+    const char *previous = NULL;
+    uint32 previous_len = 0;
 
     memset(v->nulls, false, v->nrows * sizeof(bool));
     for (int i = 0; i < v->nrows; ++i)
@@ -1437,9 +1442,23 @@ decode_text(Vector *v, StringInfo src, int *in_place)
             sc_corrupt();
         len = read32(p);
         p += 4;
-        if (len > end - p || (len && !pg_verify_mbstr(PG_UTF8, p, len, true)))
+        if (len > end - p)
             sc_corrupt();
-        v->values[i] = vector_text(p, len, in_place);
+        /* The vector owns both the immutable bytes and any aligned copy.
+         * A byte-identical run needs only one UTF8 check and one Datum. */
+        if (previous && len == previous_len && !memcmp(p, previous, len))
+        {
+            v->values[i] = v->values[i-1];
+            ++metrics.dense_reuses;
+        }
+        else
+        {
+            if (len && !pg_verify_mbstr(PG_UTF8, p, len, true))
+                sc_corrupt();
+            v->values[i] = vector_text(p, len, in_place);
+            previous = p;
+            previous_len = len;
+        }
         p += len;
     }
     src->cursor = p - src->data;
@@ -1819,7 +1838,7 @@ emit_totals(ReturnSetInfo *rs, IntegerTotal *totals, int n)
 
 static void
 legacy_rows(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
-            TupleDesc desc, const int *map, IntegerTotal *totals)
+            TupleDesc desc, const int *map, IntegerTotal *totals, ScGroup *group)
 {
     bytea *body = sc_decompress_body("SCB1", payload, MAX_BYTES);
     int len = VARSIZE(body) - VARHDRSZ;
@@ -1837,7 +1856,7 @@ legacy_rows(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     if (ARR_NDIM(array) != 1 || ARR_DIMS(array)[0] != expected || expected < 1)
         sc_corrupt();
     deconstruct_array(array, rowtype, -1, false, TYPALIGN_DOUBLE, &rows, &absent, &n);
-    if (map)
+    if (map || group)
     {
         values = palloc(sizeof(Datum) * desc->natts);
         nulls = palloc(sizeof(bool) * desc->natts);
@@ -1850,11 +1869,20 @@ legacy_rows(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
             sc_corrupt();
         tuple.t_data = DatumGetHeapTupleHeader(rows[r]);
         tuple.t_len = HeapTupleHeaderGetDatumLength(tuple.t_data);
-        if (map)
+        if (map || group)
         {
             /* SCB1 always restores the entire row. Reduce integers or pack
              * the selected columns left for the native executor. */
             heap_deform_tuple(&tuple, desc, values, nulls);
+            if (group)
+            {
+                if (sc_group_legacy(group, values, nulls))
+                {
+                    ++metrics.emitted;
+                    metrics.output_columns += rs->setDesc->natts;
+                }
+                continue;
+            }
             if (totals)
             {
                 for (int i = 0; i < desc->natts; ++i)
@@ -2147,7 +2175,7 @@ verify_vectors(TupleDesc desc, Datum *original, Vector **vectors, int n)
 static void
 read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
              bytea *mask, bool placeholder, ArrayType *program, ArrayType *bounds,
-             TupleDesc desc, const int *map, IntegerTotal *totals, Datum *original)
+             TupleDesc desc, const int *map, IntegerTotal *totals, Datum *original, ScGroup *group)
 {
     int width = desc->natts;
     int header = PREFIX + width * ENTRY;
@@ -2191,7 +2219,7 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
     {
         if (original)
             sc_corrupt();
-        legacy_rows(rs, payload, rowtype, expected, desc, map, totals);
+        legacy_rows(rs, payload, rowtype, expected, desc, map, totals, group);
         return;
     }
     if (VARSIZE(directory) != header + VARHDRSZ || memcmp(data, "SCC1", 4) != 0)
@@ -2321,6 +2349,23 @@ read_columns(ReturnSetInfo *rs, Datum payload, Oid rowtype, int expected,
         verify_vectors(desc, original, vectors, n);
         return;
     }
+    if (group)
+    {
+        start = timer_start();
+        for (int j = 0; j < count; ++j)
+        {
+            Vector *v = vectors[j];
+
+            sc_group_bind(group, v->att+1, v->values, v->nulls);
+        }
+        kept = sc_group_run(group, n);
+        metrics.emitted += kept;
+        metrics.output_columns += (uint64) kept * rs->setDesc->natts;
+        timer_stop(start, &metrics.aggregate_ns);
+        for (int j = 0; j < count; ++j)
+            retain(vectors[j]);
+        return;
+    }
     metrics.emitted += kept;
     metrics.output_columns += (uint64) kept * rs->setDesc->natts;
     start = timer_start();
@@ -2370,7 +2415,7 @@ sc_verify_columns(PG_FUNCTION_ARGS)
     if (memchr(missing, true, n * sizeof(bool)))
         sc_corrupt();
     read_columns(&rs, PG_GETARG_DATUM(0), type, n, NULL, false, NULL, NULL,
-                 rs.setDesc, NULL, NULL, rows);
+                 rs.setDesc, NULL, NULL, rows, NULL);
     MemoryContextSwitchTo(old);
     MemoryContextDelete(scratch);
     ReleaseTupleDesc(rs.setDesc);
@@ -2396,7 +2441,37 @@ sc_archive_rows(PG_FUNCTION_ARGS)
                  PG_ARGISNULL(7) ? NULL : PG_GETARG_BYTEA_PP(7),
                  !PG_ARGISNULL(8) && PG_GETARG_BOOL(8),
                  PG_NARGS() > 9 && !PG_ARGISNULL(9) ? PG_GETARG_ARRAYTYPE_P(9) : NULL,
-                 NULL, rs->setDesc, NULL, NULL, NULL);
+                 NULL, rs->setDesc, NULL, NULL, NULL, NULL);
+    MemoryContextSwitchTo(old);
+    MemoryContextDelete(scratch);
+    PG_RETURN_NULL();
+}
+
+Datum
+sc_archive_group(PG_FUNCTION_ARGS)
+{
+    ReturnSetInfo *rs = (ReturnSetInfo *) fcinfo->resultinfo;
+    Oid rowtype = get_element_type(get_fn_expr_argtype(fcinfo->flinfo, 1));
+    MemoryContext scratch, old;
+    TupleDesc source;
+    ScGroup *group;
+    bytea *mask;
+
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(2) || PG_ARGISNULL(3) || PG_ARGISNULL(4) ||
+        !OidIsValid(get_typ_typrelid(rowtype)) ||
+        PG_GETARG_INT32(2) < 1 || PG_GETARG_INT32(2) > MAX_ROWS)
+        sc_corrupt();
+    InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+    scratch = AllocSetContextCreate(CurrentMemoryContext, "archive block groups", ALLOCSET_DEFAULT_SIZES);
+    old = MemoryContextSwitchTo(scratch);
+    source = lookup_rowtype_tupdesc(rowtype, -1);
+    mask = palloc0(VARHDRSZ + source->natts);
+    SET_VARSIZE(mask, VARHDRSZ + source->natts);
+    group = sc_group_prepare(fcinfo, source, rs, mask);
+    ++metrics.projected;
+    read_columns(rs, PG_GETARG_DATUM(0), rowtype, PG_GETARG_INT32(2), mask,
+                 false, NULL, NULL, source, NULL, NULL, NULL, group);
+    ReleaseTupleDesc(source);
     MemoryContextSwitchTo(old);
     MemoryContextDelete(scratch);
     PG_RETURN_NULL();
@@ -2472,7 +2547,7 @@ projected_rows(FunctionCallInfo fcinfo, ProjectionKind kind)
     read_columns(rs, PG_GETARG_DATUM(0), rowtype, PG_GETARG_INT32(2), mask,
                  covered,
                  aggregate || PG_ARGISNULL(4) ? NULL : PG_GETARG_ARRAYTYPE_P(4),
-                 aggregate || PG_ARGISNULL(5) ? NULL : PG_GETARG_ARRAYTYPE_P(5), source, map, totals, NULL);
+                 aggregate || PG_ARGISNULL(5) ? NULL : PG_GETARG_ARRAYTYPE_P(5), source, map, totals, NULL, NULL);
     if (totals)
         emit_totals(rs, totals, PG_GETARG_INT32(2));
     ReleaseTupleDesc(source);
@@ -2507,8 +2582,10 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
     bool first = true;
 
     initStringInfo(&json);
+    appendStringInfoChar(&json, '{');
+    sc_group_metrics(&json, PG_GETARG_BOOL(0));
     appendStringInfo(&json,
-        "{\"blocks\":" UINT64_FORMAT ",\"directory_bytes\":" UINT64_FORMAT
+        "\"blocks\":" UINT64_FORMAT ",\"directory_bytes\":" UINT64_FORMAT
         ",\"legacy\":" UINT64_FORMAT ",\"full\":" UINT64_FORMAT
         ",\"placeholders\":" UINT64_FORMAT ",\"external\":" UINT64_FORMAT
         ",\"projected_blocks\":" UINT64_FORMAT ",\"emitted_rows\":" UINT64_FORMAT
@@ -2530,6 +2607,7 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         ",\"cache_copy_bytes\":" UINT64_FORMAT ",\"skipped_copy_bytes\":" UINT64_FORMAT
         ",\"compression_trials\":" UINT64_FORMAT ",\"compression_saved_bytes\":" UINT64_FORMAT
         ",\"fast_output_rows\":" UINT64_FORMAT ",\"dense_text_rows\":" UINT64_FORMAT
+        ",\"dense_text_reuses\":" UINT64_FORMAT
         ",\"single_output_rows\":" UINT64_FORMAT ",\"literal_like_rows\":" UINT64_FORMAT
         ",\"literal_like_reuses\":" UINT64_FORMAT ",\"verified_rows\":" UINT64_FORMAT
         ",\"integer_stats_rows\":" UINT64_FORMAT ",\"text_allocated_bytes\":" UINT64_FORMAT
@@ -2556,7 +2634,7 @@ sc_archive_metrics(PG_FUNCTION_ARGS)
         metrics.oversize, metrics.parallel_bypasses,
         metrics.admissions, metrics.admission_skips, metrics.admission_probes,
         metrics.admission_reuses, metrics.copy_bytes, metrics.skipped_copy_bytes,
-        metrics.trials, metrics.saved, metrics.fast_rows, metrics.dense_text,
+        metrics.trials, metrics.saved, metrics.fast_rows, metrics.dense_text, metrics.dense_reuses,
         metrics.single_rows, metrics.literal_rows, metrics.literal_reuses,
         metrics.verified_rows, metrics.stats_rows,
         metrics.text_allocated, metrics.prefix_keys, metrics.prefix_hits,

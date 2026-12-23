@@ -19,7 +19,7 @@ def archived():
 
 class ClickBenchReportTest(unittest.TestCase):
     def test_published_tables(self):
-        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8"):
+        for version in ("1.6.1", "1.7.0", "1.8.0", "1.8.1", "1.8.2", "1.8.3", "1.8.4", "1.8.5", "1.8.6", "1.8.7", "1.8.8", "1.8.9"):
             with self.subTest(version=version):
                 folder = ROOT / "docs" / version / "benchmarks"
                 raw = (folder / "click.json.gz").read_bytes()
@@ -55,6 +55,30 @@ class ClickBenchReportTest(unittest.TestCase):
             if row.startswith("| Q") or row.startswith("| **Sum"):
                 self.assertIn(row.replace("Sum of medians", "合计"), report)
         return raw, versions
+
+    def test_block_preaggregation(self):
+        for demand in (False, True):
+            raw, run = self.check_version_comparison("1.8.8", "1.8.9", on_demand=demand)
+            self.assertEqual(run["settings"]["work_mem"], "4096")
+            for corrupt in [
+                lambda d: d["queries"][4]["scan_metrics"]["on"].update(group_distinct_blocks=0),
+                lambda d: d["queries"][8]["scan_metrics"]["on"].update(group_output_rows=7255),
+                lambda d: d["queries"][9]["complete_sha256"].update(previous="wrong"),
+                lambda d: d["queries"][11]["group_plans"]["on"]["Plan"].update(Plans=[]),
+                lambda d: d["queries"][14]["scan_metrics"]["on"].update(group_peak_bytes=524289),
+                lambda d: d["queries"][18]["scan_metrics"]["on"].update(group_budget_stops=1),
+                lambda d: d["queries"][27].update(complete_rows=0),
+                lambda d: d["queries"][28]["scan_metrics"]["on"].update(regexp_calls=96947),
+                lambda d: d["queries"][32]["group_plans"].pop("previous"),
+                lambda d: d["queries"][33]["scan_metrics"]["on"].update(dense_text_reuses=0),
+                lambda d: d["queries"][34]["scan_metrics"]["on"].update(group_repeated_rows=0),
+                lambda d: d["high_cardinality"]["on"]["metrics"].update(group_passthrough_rows=100000),
+                lambda d: d["high_cardinality"]["on"].update(sha256="wrong"),
+            ]:
+                data = json.loads(raw)
+                corrupt(data)
+                with self.assertRaises(ValueError):
+                    render(data, "f" * 40)
 
     def test_adaptive_archive(self):
         for demand in (False, True):
