@@ -1,6 +1,6 @@
 # ClickBench 复现手册
 
-[1.8.8 实测](../../docs/1.8.8/benchmarks/README.md) · [1.8.7 实测](../../docs/1.8.7/benchmarks/README.md) · [1.8.6 实测](../../docs/1.8.6/benchmarks/README.md) · [1.8.5 实测](../../docs/1.8.5/benchmarks/README.md) · [1.8.4 实测](../../docs/1.8.4/benchmarks/README.md) · [1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
+[1.8.9 实测](../../docs/1.8.9/benchmarks/README.md) · [1.8.8 实测](../../docs/1.8.8/benchmarks/README.md) · [1.8.7 实测](../../docs/1.8.7/benchmarks/README.md) · [1.8.6 实测](../../docs/1.8.6/benchmarks/README.md) · [1.8.5 实测](../../docs/1.8.5/benchmarks/README.md) · [1.8.4 实测](../../docs/1.8.4/benchmarks/README.md) · [1.8.3 实测](../../docs/1.8.3/benchmarks/README.md) · [1.8.2 实测](../../docs/1.8.2/benchmarks/README.md) · [1.8.1 实测](../../docs/1.8.1/benchmarks/README.md) · [1.8.0 实测](../../docs/1.8.0/benchmarks/README.md) · [1.7.0 实测](../../docs/1.7.0/benchmarks/README.md) · [1.6.1 实测](../../docs/1.6.1/benchmarks/README.md) · [官方规则](https://github.com/ClickHouse/ClickBench/blob/c61045f5e18de818d61dc8a867ac223132a6083e/README.md#rules-and-contribution)
 
 ## GitHub Actions 手动运行
 
@@ -29,7 +29,7 @@ cd "$work"
 sample="$src/benchmarks/clickbench/sample.py"
 python3 "$sample" --prepare
 python3 "$sample" --suite clickbench --rounds 9 --serial --include-on-demand --profile-scans \
-    --candidate-version 1.8.8 --output sample.json
+    --candidate-version 1.8.9 --output sample.json
 ```
 
 脚本对上游 PostgreSQL 建表语句、43 条查询及 TSV 前 100,000 行校验 SHA-256。从 gzip 前 40 MiB 截取样本，也可在工作目录预置 `create.sql`、`queries.sql` 和 `hits.tsv`。以上命令不清系统缓存、不连接业务表、不投稿。运行数据保存在仓库外。
@@ -100,6 +100,25 @@ python3 "$sample" --compare "$work/baseline" --candidate-dir "$work/candidate" \
 第一轮保留默认预计算。第二轮的 `--compare-on-demand` 要求 `--compare` 和 `--profile-scans`，两版均按需计算，确认两侧未存储列统计且压缩块摘要相同。两轮都记录各自的原生 PG 基线。四组统计策略对照另用上面的 `--include-on-demand` 命令，复现 1.8.5 本地报告时加 `--candidate-dir "$work/candidate"`。每轮都用独立输出文件。
 
 脚本只在创建扩展的连接设置 `extension_control_path`。记录实际 `extversion` 和 C 函数的 `probin`，并校验独立目录中的模块绝对路径和 SHA-256。可对同一 SQL 版本的不同模块做比较。仅在候选构建使用旧式行数组载荷时加 `--profile-decoder`，单独预热并测量解压字节、还原数组、逐行计数三条累计耗时，结果在 `decoder_ms`。
+
+### 复现 1.8.9 对照
+
+在固定输入所在目录中，使用上面的 `build_archive_module` 函数。以下命令假设 `HEAD` 为已提交的 1.8.9 源码。请让 PostgreSQL 服务账户能够访问两个模块目录。保持 `work_mem=4MB` 和默认 512 KiB 的块内分组预算。
+
+```bash
+build_archive_module v1.8.8 "$work/base188"
+build_archive_module HEAD "$work/build189"
+args=(--candidate-dir "$work/build189" --candidate-version 1.8.9 --suite clickbench --rounds 9 --serial --profile-scans)
+base=(--compare "$work/base188" --baseline-version 1.8.8)
+python3 -B "$sample" "${args[@]}" --include-on-demand --output click.json
+python3 -B "$sample" "${args[@]}" "${base[@]}" --output compare.json
+python3 -B "$sample" "${args[@]}" "${base[@]}" --compare-on-demand --output demand.json
+for f in click compare demand; do
+    python3 -B "$src/ci/clickbench_report.py" "$f.json" "$(git -C "$src" rev-parse HEAD)" > "$f.md"
+done
+```
+
+1.8.9 的诊断回放增加 Q9、Q10、Q12、Q14、Q15。对 Q9–19、Q28、Q29、Q34 和 Q35，去掉 HAVING、排序和 LIMIT，再按分组键排序，逐字节比较所有模式下的完整结果，记录 `complete_rows` 和 `complete_sha256`。Q5、Q6 直接核对精确去重值。另用 Q33 的两个键和 COUNT 回放高基数回退，保存在 `high_cardinality`。这些检查在计时结束后执行。原始 Q33 仍单独核对完整分组和前十名成员。详见[结果与原始文件](../../docs/1.8.9/benchmarks/README.md)。
 
 ### 复现 1.8.8 对照
 

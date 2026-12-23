@@ -8,6 +8,7 @@
 #include "postgres.h"
 #include "fmgr.h"
 #include "codec.h"
+#include "archive_group.h"
 
 #include "access/stratnum.h"
 #include "access/attmap.h"
@@ -1971,6 +1972,422 @@ project_rows(Archive *a)
         narrow_union(a, selected, width);
 }
 
+/* PostgreSQL retains the final aggregate, DISTINCT, HAVING, ordering and
+ * LIMIT. Only the two inputs of the matched UNION ALL become partial
+ * states. Do all work on a private copy; a failed match discards it. */
+typedef struct
+{
+    Archive *a;
+    Expr *hot[SG_MAX_FIELDS];
+    ScGroupOp op[SG_MAX_FIELDS];
+    int att[SG_MAX_FIELDS];
+    int width;
+    int distinct;
+    int filter;
+    int sums;
+    Const *pattern, *replacement;
+    bool failed;
+} GroupBuild;
+
+static bool
+can_execute(Oid fn)
+{
+    return OidIsValid(fn) &&
+        object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) == ACLCHECK_OK;
+}
+
+static int
+group_source(GroupBuild *b, Node *node)
+{
+    Var *v;
+    TargetEntry *te;
+
+    if (!IsA(node, Var))
+        return 0;
+    v = (Var *) node;
+    if (v->varno != 1 || v->varlevelsup || v->varattno <= 0 ||
+        v->varattno > list_length(b->a->hot->targetList))
+        return 0;
+    te = list_nth_node(TargetEntry, b->a->hot->targetList, v->varattno-1);
+    if (te->resjunk || !IsA(te->expr, Var) ||
+        exprType((Node *) te->expr) != v->vartype ||
+        exprTypmod((Node *) te->expr) != v->vartypmod ||
+        exprCollation((Node *) te->expr) != v->varcollid)
+        return 0;
+    return v->varattno;
+}
+
+static Expr *
+hot_column(GroupBuild *b, int att)
+{
+    return copyObject(list_nth_node(TargetEntry, b->a->hot->targetList, att-1)->expr);
+}
+
+static Expr *
+group_field(GroupBuild *b, ScGroupOp op, int att, Expr *hot)
+{
+    int j;
+
+    for (j = 0; j < b->width; ++j)
+        if (b->op[j] == op && b->att[j] == att)
+            break;
+    if (j == SG_MAX_FIELDS)
+    {
+        b->failed = true;
+        return hot;
+    }
+    if (j == b->width)
+    {
+        b->op[j] = op;
+        b->att[j] = att;
+        b->hot[j] = hot;
+        b->width++;
+    }
+    return (Expr *) makeVar(1, j+1, exprType((Node *) hot), exprTypmod((Node *) hot),
+                             exprCollation((Node *) hot), 0);
+}
+
+static bool
+group_key_type(Node *expr)
+{
+    Oid type = exprType(expr);
+    Oid coll = exprCollation(expr);
+
+    return sc_integer_type(type) ||
+        (sc_text_type(type) && OidIsValid(coll) && get_collation_isdeterministic(coll));
+}
+
+static bool
+group_key(GroupBuild *b, ListCell *lc, Oid regex)
+{
+    Node *key = lfirst(lc);
+    FuncExpr *fn;
+    int att;
+    ScGroupOp op;
+    Expr *hot;
+
+    if (IsA(key, Const))
+        return true;
+    att = group_source(b, key);
+    if (att && group_key_type(key))
+    {
+        lfirst(lc) = group_field(b, SG_KEY, att, hot_column(b, att));
+        return true;
+    }
+    if (!IsA(key, FuncExpr))
+        return false;
+    fn = (FuncExpr *) key;
+    if (!can_execute(fn->funcid))
+        return false;
+    if (fn->funcid == F_EXTRACT_TEXT_TIMESTAMP && list_length(fn->args) == 2 &&
+        IsA(linitial(fn->args), Const))
+    {
+        Const *unit = linitial_node(Const, fn->args);
+
+        att = group_source(b, lsecond(fn->args));
+        if (!att || unit->constisnull || unit->consttype != TEXTOID ||
+            strcmp(TextDatumGetCString(unit->constvalue), "minute") != 0)
+            return false;
+        op = SG_MINUTE;
+        hot = (Expr *) copyObject(fn);
+        lsecond(((FuncExpr *) hot)->args) = hot_column(b, att);
+    }
+    else if (fn->funcid == regex && list_length(fn->args) == 3 && !b->pattern &&
+             fn->inputcollid == DEFAULT_COLLATION_OID &&
+             fn->funccollid == DEFAULT_COLLATION_OID &&
+             IsA(lsecond(fn->args), Const) && IsA(lthird(fn->args), Const) &&
+             can_execute(F_REGEXP_REPLACE_TEXT_TEXT_TEXT) &&
+             getExtensionOfObject(ProcedureRelationId, regex) == get_extension_oid("sensor_compress", true))
+    {
+        att = group_source(b, text_arg(linitial(fn->args)));
+        b->pattern = lsecond_node(Const, fn->args);
+        b->replacement = lthird_node(Const, fn->args);
+        if (!att || b->pattern->constisnull || b->replacement->constisnull ||
+            !get_collation_isdeterministic(DEFAULT_COLLATION_OID))
+            return false;
+        op = SG_REGEX;
+        hot = (Expr *) copyObject(fn);
+        linitial(((FuncExpr *) hot)->args) = cast_value(hot_column(b, att), TEXTOID);
+    }
+    else
+        return false;
+    lfirst(lc) = group_field(b, op, att, hot);
+    return true;
+}
+
+static int
+distinct_key(GroupBuild *b, Aggref *agg)
+{
+    Node *arg;
+
+    if (agg->aggfnoid != F_COUNT_ANY || list_length(agg->aggdistinct) != 1 ||
+        agg->aggfilter || agg->aggorder || agg->aggdirectargs || agg->agglevelsup ||
+        list_length(agg->args) != 1)
+        return 0;
+    arg = (Node *) linitial_node(TargetEntry, agg->args)->expr;
+    if (!group_key_type(arg))
+        return 0;
+    return group_source(b, arg);
+}
+
+static Expr *
+group_transition(GroupBuild *b, Aggref *agg)
+{
+    Expr *arg, *hot, *partial_sum, *total, *count;
+    ScGroupOp op = SG_SUM;
+    int att;
+    Oid fn = agg->aggfnoid;
+
+    if (!can_execute(fn))
+        return NULL;
+    if (agg->aggdistinct)
+    {
+        Aggref *out;
+
+        if (!b->distinct || distinct_key(b, agg) != b->distinct)
+            return NULL;
+        /* Different blocks and hot rows may contain the same pair. Never
+         * sum local distinct counts. Keep PostgreSQL's original DISTINCT. */
+        out = copyObject(agg);
+        linitial_node(TargetEntry, out->args)->expr =
+            group_field(b, SG_DISTINCT, b->distinct, hot_column(b, b->distinct));
+        return (Expr *) out;
+    }
+    if (!plain_aggregate(agg) || !can_execute(F_SUM_INT4))
+        return NULL;
+    if (fn == F_COUNT_ && agg->aggstar)
+        return aggregate(agg, F_SUM_INT4, INT8OID,
+                         group_field(b, SG_COUNT, 0, int4_const(1)));
+    if (list_length(agg->args) != 1)
+        return NULL;
+    arg = linitial_node(TargetEntry, agg->args)->expr;
+    att = group_source(b, (Node *) arg);
+    if (fn == F_MIN_TEXT && att && agg->inputcollid == DEFAULT_COLLATION_OID &&
+        get_collation_isdeterministic(DEFAULT_COLLATION_OID))
+        return aggregate(agg, fn, TEXTOID, group_field(b, SG_MIN, att, hot_column(b, att)));
+    if ((fn != F_SUM_INT2 && fn != F_SUM_INT4 && fn != F_AVG_INT2 && fn != F_AVG_INT4) ||
+        !can_execute(F_SUM_INT8) || !can_execute(F_NUMERIC_INT8) || !can_execute(F_INT8_NUMERIC))
+        return NULL;
+    if (att)
+    {
+        ++b->sums;
+        hot = hot_column(b, att);
+    }
+    else if (fn == F_AVG_INT4 && IsA(arg, FuncExpr) && enable_text_reuse)
+    {
+        FuncExpr *length = (FuncExpr *) arg;
+        Oid type = TEXTOID;
+        Oid helper = LookupFuncName(list_make2(makeString("sensor_compress"),
+                                               makeString("_archive_length")), 1, &type, true);
+
+        if (length->funcid != helper || !can_execute(helper) ||
+            getExtensionOfObject(ProcedureRelationId, helper) != get_extension_oid("sensor_compress", true) ||
+            list_length(length->args) != 1)
+            return NULL;
+        att = group_source(b, text_arg(linitial(length->args)));
+        if (!att)
+            return NULL;
+        op = SG_LENGTH;
+        hot = copyObject(arg);
+        linitial(((FuncExpr *) hot)->args) = cast_value(hot_column(b, att), TEXTOID);
+    }
+    else
+        return NULL;
+    partial_sum = group_field(b, op, att, cast_value(hot, INT8OID));
+    total = aggregate(agg, F_SUM_INT8, NUMERICOID, partial_sum);
+    if (fn == F_SUM_INT2 || fn == F_SUM_INT4)
+        return cast_value(total, INT8OID);
+    if (!can_execute(F_NUMERIC_DIV))
+        return NULL;
+    count = group_field(b, SG_NONNULL, att, one_row(b->a->hot, att, NVALUES, INT4OID));
+    /* SUM remains NULL for an all-NULL group, so strict numeric division
+     * never divides a non-null numerator by a zero count. */
+    return call2(F_NUMERIC_DIV, NUMERICOID, total,
+                 cast_value(aggregate(agg, F_SUM_INT4, INT8OID, count), NUMERICOID));
+}
+
+static Node *
+group_mutate(Node *node, GroupBuild *b)
+{
+    if (!node || b->failed)
+        return node;
+    if (IsA(node, Aggref))
+    {
+        Expr *expr = group_transition(b, (Aggref *) node);
+
+        if (!expr)
+            b->failed = true;
+        return expr ? (Node *) expr : node;
+    }
+    if (IsA(node, Var))
+    {
+        Var *v = (Var *) node;
+
+        if (v->varno != 2 || v->varlevelsup || v->varattno <= 0)
+            b->failed = true;
+        return node;
+    }
+    if (IsA(node, Query) || IsA(node, SubLink) || IsA(node, GroupingFunc))
+    {
+        b->failed = true;
+        return node;
+    }
+    return expression_tree_mutator(node, group_mutate, b);
+}
+
+static bool
+group_filter(GroupBuild *b, Node *qual)
+{
+    OpExpr *op;
+    Const *rhs;
+    int att;
+
+    if (!qual)
+        return true;
+    if (!IsA(qual, OpExpr) || !enable_late)
+        return false;
+    op = (OpExpr *) qual;
+    if (get_opcode(op->opno) != F_TEXTNE || !can_execute(F_TEXTNE) ||
+        !OidIsValid(op->inputcollid) || !get_collation_isdeterministic(op->inputcollid) ||
+        list_length(op->args) != 2 || !IsA(lsecond(op->args), Const))
+        return false;
+    rhs = lsecond_node(Const, op->args);
+    att = group_source(b, text_arg(linitial(op->args)));
+    if (!att || rhs->consttype != TEXTOID || rhs->constisnull ||
+        VARSIZE_ANY_EXHDR(DatumGetTextPP(rhs->constvalue)) != 0)
+        return false;
+    b->filter = att;
+    b->a->hot->jointree->quals = copyObject(qual);
+    linitial(((OpExpr *) b->a->hot->jointree->quals)->args) =
+        cast_value(hot_column(b, att), TEXTOID);
+    return true;
+}
+
+/* Rebuild both narrow arms together. Retain the original view RTE, locks,
+ * permission records, snapshot and lateral dependency on the block row. */
+static void
+group_arms(GroupBuild *b, Oid reader)
+{
+    Archive *a = b->a;
+    RangeTblEntry *rows = rt_fetch(2, a->cold->rtable);
+    RangeTblFunction *rtf = linitial_node(RangeTblFunction, rows->functions);
+    JoinExpr *join = linitial_node(JoinExpr, a->cold->jointree->fromlist);
+    List *args = a->read->args;
+    ArrayExpr *program = makeNode(ArrayExpr);
+
+    program->array_typeid = INT4ARRAYOID;
+    program->element_typeid = INT4OID;
+    program->location = -1;
+    a->hot->targetList = a->cold->targetList = a->set->targetList = NIL;
+    a->op->colTypes = a->op->colTypmods = a->op->colCollations = NIL;
+    rtf->funccolcount = 0;
+    for (int j = 0; j < b->width; ++j)
+    {
+        Expr *hot = b->hot[j];
+        Oid type = exprType((Node *) hot);
+        int32 mod = exprTypmod((Node *) hot);
+        Oid coll = exprCollation((Node *) hot);
+        char *name = psprintf("__sc_group_%d", j+1);
+        Expr *cold = (Expr *) makeVar(2, j+1, type, mod, coll, 0);
+        Expr *set = (Expr *) makeVar(1, j+1, type, mod, coll, 0);
+
+        program->elements = lappend(program->elements, int4_const(b->op[j]));
+        program->elements = lappend(program->elements, int4_const(b->att[j]));
+        project_attribute(rtf, makeString(name), type, mod, coll);
+        a->hot->targetList = lappend(a->hot->targetList, makeTargetEntry(hot, j+1, name, false));
+        a->cold->targetList = lappend(a->cold->targetList, makeTargetEntry(cold, j+1, name, false));
+        a->set->targetList = lappend(a->set->targetList, makeTargetEntry(set, j+1, name, false));
+        a->op->colTypes = lappend_oid(a->op->colTypes, type);
+        a->op->colTypmods = lappend_int(a->op->colTypmods, mod);
+        a->op->colCollations = lappend_oid(a->op->colCollations, coll);
+    }
+    a->view->eref->colnames = list_copy(rtf->funccolnames);
+    rows->eref->colnames = list_copy(rtf->funccolnames);
+    rt_fetch(1, a->set->rtable)->eref->colnames = list_copy(rtf->funccolnames);
+    rt_fetch(2, a->set->rtable)->eref->colnames = list_copy(rtf->funccolnames);
+    a->read->funcid = reader;
+    a->read->funcresulttype = RECORDOID;
+    a->read->inputcollid = DEFAULT_COLLATION_OID;
+    a->read->args = list_make5(linitial(args), lsecond(args), list_nth(args, 3),
+                               program, int4_const(b->filter));
+    a->read->args = lappend(a->read->args, b->pattern ? b->pattern :
+                            makeNullConst(TEXTOID, -1, DEFAULT_COLLATION_OID));
+    a->read->args = lappend(a->read->args, b->replacement ? b->replacement :
+                            makeNullConst(TEXTOID, -1, DEFAULT_COLLATION_OID));
+    a->cold->jointree->fromlist = list_make2(join->larg, join->rarg);
+    a->cold->rtable = list_truncate(a->cold->rtable, 2);
+}
+
+static bool
+rewrite_groups(Query *q)
+{
+#if PG_VERSION_NUM >= 180000
+    Oid types[] = {BYTEAOID, ANYARRAYOID, INT4OID, INT4ARRAYOID, INT4OID, TEXTOID, TEXTOID};
+    Oid texttypes[] = {TEXTOID, TEXTOID, TEXTOID};
+    Oid reader, regex;
+    Archive a = {0};
+    GroupBuild b = {.a = &a};
+    ListCell *lc;
+
+    if (q->groupingSets || q->hasWindowFuncs || q->hasSubLinks || q->hasTargetSRFs ||
+        q->distinctClause || q->cteList || q->rowMarks || !match_archive(q, &a) ||
+        a.unnest || list_length(a.read->args) != 12 || a.op->groupClauses ||
+        !can_execute(a.read->funcid) || !group_filter(&b, q->jointree->quals))
+        return false;
+    reader = LookupFuncName(list_make2(makeString("sensor_compress"), makeString("_archive_group")),
+                            lengthof(types), types, true);
+    if (!can_execute(reader) ||
+        getExtensionOfObject(ProcedureRelationId, reader) != get_extension_oid("sensor_compress", true))
+        return false;
+    regex = LookupFuncName(list_make2(makeString("sensor_compress"),
+                                      makeString("_archive_regexp_replace")), 3, texttypes, true);
+    if (q->groupClause)
+    {
+        RangeTblEntry *group;
+
+        if (list_length(q->rtable) != 2)
+            return false;
+        group = lsecond_node(RangeTblEntry, q->rtable);
+        if (group->rtekind != RTE_GROUP)
+            return false;
+        foreach(lc, group->groupexprs)
+            if (!group_key(&b, lc, regex))
+                return false;
+        if (!b.width)
+            return false;
+    }
+    foreach(lc, q->targetList)
+    {
+        TargetEntry *te = lfirst_node(TargetEntry, lc);
+
+        if (IsA(te->expr, Aggref) && ((Aggref *) te->expr)->aggdistinct)
+        {
+            int att = distinct_key(&b, (Aggref *) te->expr);
+
+            if (!att || (b.distinct && b.distinct != att))
+                return false;
+            b.distinct = att;
+            (void) group_field(&b, SG_DISTINCT, att, hot_column(&b, att));
+        }
+        else if (!q->groupClause)
+            return false;
+    }
+    if (!b.width || b.width > SG_MAX_KEYS || (!q->groupClause && q->havingQual))
+        return false;
+    q->targetList = (List *) group_mutate((Node *) q->targetList, &b);
+    q->havingQual = group_mutate(q->havingQual, &b);
+    /* Without DISTINCT, widening several plain integer transitions can
+     * increase spill on high-cardinality inputs. Retain deferred means. */
+    if (b.failed || (!b.distinct && b.sums > 1))
+        return false;
+    q->jointree->quals = NULL;
+    group_arms(&b, reader);
+    return true;
+#else
+    return false;
+#endif
+}
+
 static PlannedStmt *
 archive_planner(Query *parse, const char *text, int options, ParamListInfo params)
 {
@@ -1988,6 +2405,20 @@ archive_planner(Query *parse, const char *text, int options, ParamListInfo param
         if (match_archive(candidate, &a))
         {
             reuse_group_text(candidate);
+            if (sc_enable_groups && enable_archive_stats && enable_projection &&
+                candidate->hasAggs && (candidate->groupClause ||
+                (list_length(candidate->targetList) == 1 &&
+                 IsA(linitial_node(TargetEntry, candidate->targetList)->expr, Aggref) &&
+                 ((Aggref *) linitial_node(TargetEntry, candidate->targetList)->expr)->aggdistinct)))
+            {
+                Query *trial = copyObject(candidate);
+
+                if (rewrite_groups(trial))
+                {
+                    parse = trial;
+                    goto planned;
+                }
+            }
             defer_group_means(candidate);
             project_columns(candidate, &a);
             if (!(enable_archive_stats && candidate->hasAggs && simple_select(candidate) &&
@@ -2006,6 +2437,7 @@ archive_planner(Query *parse, const char *text, int options, ParamListInfo param
             parse = candidate;
         }
     }
+planned:
     if (previous_planner)
         return previous_planner(parse, text, options, params);
     return standard_planner(parse, text, options, params);
